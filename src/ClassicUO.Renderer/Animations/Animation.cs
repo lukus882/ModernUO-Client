@@ -10,10 +10,11 @@ using ClassicUO.Utility.Logging;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Uo.Pack;
+using Uo.Buffers;
 
 namespace ClassicUO.Renderer.Animations
 {
-    public sealed class Animations
+    public sealed partial class Animations
     {
         private readonly TextureAtlas _atlas;
         private readonly PixelPicker _picker = new PixelPicker();
@@ -26,7 +27,7 @@ namespace ClassicUO.Renderer.Animations
             _animationLoader = animationLoader;
             int page = 4096;
 #if CUO_DEVTOOLS
-            // CLEANUP(release): smaller anim atlas pages so the anim_atlas_lru gates evict within a short scene
+            // smaller anim atlas pages so the anim_atlas_lru gates evict within a short scene
             if (int.TryParse(Environment.GetEnvironmentVariable("CUO_ANIM_ATLAS_PAGE"), out int p) && p >= 1024 && p <= 4096)
             {
                 page = p;
@@ -211,9 +212,15 @@ namespace ClassicUO.Renderer.Animations
             {
                 if (_lru != null && _evictedAt.Count != 0 && _evictedAt.Remove(DirKey(id, action, dir), out long evictedAt))
                 {
-                    // anim_atlas_lru: an evicted direction loads again through the async first-sight path
+                    // anim_atlas_lru: an evicted direction loads again through the async path
                     _lru.OnReload(evictedAt, AtlasPageClock.NowMs);
-                    sprites = LoadDirection(id, action, dir, sync, evicted: true);
+                    sprites = LoadDirection(id, action, dir, sync);
+
+                    if (_pendingSprites.Contains(sprites))
+                    {
+                        _lru.AsyncReloads++;
+                        _pendingReloads.Add(sprites);
+                    }
 #if CUO_DEVTOOLS
                     if (LruCheck)
                     {
@@ -232,12 +239,19 @@ namespace ClassicUO.Renderer.Animations
                 // masks now, so decode here and supersede the job; Complete drops its result without uploading
                 var loaded = LoadDirection(id, action, dir, true);
                 _pendingSprites.Remove(sprites);
+                _pendingReloads.Remove(sprites);
                 sprites = loaded;
             }
 
             if (_lru != null && sprites.Length != 0)
             {
                 TouchPages(sprites);
+
+                if (_pendingReloads.Count != 0 && _blinkMs != AtlasPageClock.NowMs && _pendingReloads.Contains(sprites))
+                {
+                    _blinkMs = AtlasPageClock.NowMs;
+                    _lru.BlinkFrames++;
+                }
             }
 
             return sprites;
@@ -254,14 +268,13 @@ namespace ClassicUO.Renderer.Animations
         }
 
         /// <summary>
-        /// The first direction of a body never seen before decodes on a worker thread when its pack chunks are not cached
-        /// (a chunk decompress is about 3 ms, a direction up to about 12 ms). CUO_ANIM_SYNC=1 restores the synchronous load.
+        /// A direction decodes on a worker thread when its pack chunks are not cached (a chunk decompress is about 3 ms, a
+        /// direction up to about 12 ms). CUO_ANIM_SYNC=1 restores the synchronous load.
         /// </summary>
         public static bool AsyncFirstSight = Environment.GetEnvironmentVariable("CUO_ANIM_SYNC") != "1";
 
         private readonly DecodeQueue<DirectionJob> _queue;
         private readonly Action<DirectionJob> _retire;
-        private bool[] _bodyDrawn; // the body has at least one direction uploaded (it may be on screen)
         // main thread: the frames of the directions submitted to a worker and not yet completed, retired or superseded by a
         // sync load
         private readonly HashSet<SpriteInfo[]> _pendingSprites = new HashSet<SpriteInfo[]>(ReferenceEqualityComparer.Instance);
@@ -270,7 +283,28 @@ namespace ClassicUO.Renderer.Animations
         /// <summary>Directions decoding on worker threads (drawn as nothing until they are ready).</summary>
         public int PendingDirections => Volatile.Read(ref _pendingJobs);
 
-        private SpriteInfo[] LoadDirection(ushort body, byte action, byte dir, bool sync, bool evicted = false)
+        /// <summary>The body whose frames <see cref="GetAnimationFrames"/> reads for <paramref name="id"/> (Body.def applied).</summary>
+        public ushort ResolveBody(ushort id) => id < _animationLoader.BodyCount ? _animationLoader.ResolveBody(id, false, out _) : id;
+
+        /// <summary>Whether (body, action, stored direction) has frames uploaded or no frames at all: drawing it now is
+        /// complete. Starts nothing (asset_prefetch_on_packet's checker).</summary>
+        public bool IsDirectionReady(ushort id, byte action, byte dir)
+        {
+            if (action >= AnimationsLoader.MAX_ACTIONS || dir >= AnimationsLoader.MAX_DIRECTIONS || id >= _animationLoader.BodyCount)
+            {
+                return true;
+            }
+
+            id = _animationLoader.ResolveBody(id, false, out _);
+            var sprites = _cache[id]?[action]?[dir];
+
+            return sprites != null && (sprites.Length == 0 || _pendingSprites.Count == 0 || !_pendingSprites.Contains(sprites));
+        }
+
+        /// <summary>Directions finished on a worker and not uploaded yet (CUO_ASSET_WAKE_CHECK).</summary>
+        public int ReadyDirections => _queue.ReadyCount;
+
+        private SpriteInfo[] LoadDirection(ushort body, byte action, byte dir, bool sync, bool prefetch = false)
         {
             // stored client direction d is UO direction d + 3, the only records that are not mirrored copies
             if (!_animationLoader.TryGetDirection(body, action, dir + 3, out var entry))
@@ -279,16 +313,17 @@ namespace ClassicUO.Renderer.Animations
             }
 
             var sprites = new SpriteInfo[entry.FrameCount];
-            _bodyDrawn ??= new bool[_animationLoader.BodyCount];
 
-            // A body with nothing uploaded yet (first sight, or its first directions still on a worker): decode on a worker
-            // unless the chunks are already cached. Until the job lands, the frames exist (count, centre and size, so
-            // animation timing and dimensions are unchanged) but have no texture, and callers draw nothing for them, as for
-            // an empty frame. Once a body has a direction uploaded, later directions and actions stay synchronous, so a
-            // visible mobile never blinks when it turns or changes action; the worker prefetches the chunks of the other
-            // directions of the action and of the first actions (walk, stand, run) so those loads rarely decompress.
-            // anim_atlas_lru: a direction loaded again after its page was evicted takes the same path (not drawn for a while)
-            if (AsyncFirstSight && !sync && (!_bodyDrawn[body] || evicted) && !IsResident(entry))
+            // A direction decodes on a worker unless its chunks are already cached: a first sight, a direction loaded again
+            // after its page was evicted (anim_atlas_lru), and a turn or new action of a body already drawn alike (owner
+            // 2026-11-20: a brief turn delay on one mobile over a whole-frame stall). Until the job lands, the frames exist
+            // (count, centre and size, so animation timing and dimensions are unchanged) but have no texture; callers draw
+            // nothing for them, as for an empty frame, and the draw keeps a mobile's previous look meanwhile
+            // (MobileSpriteExtract's hold, LookPrefetch.HoldMaxMs). The worker prefetches the chunks of the other directions
+            // of the action and of the first actions (walk, stand, run) so those loads rarely decompress.
+            bool resident = IsResident(entry);
+
+            if ((prefetch && AsyncFirstSight) || DecodesOnWorker(sync, resident))
             {
                 long heldBytes = 0;
 
@@ -313,7 +348,6 @@ namespace ClassicUO.Renderer.Animations
                 return sprites;
             }
 
-            _bodyDrawn[body] = true;
             uint[] buffer = null;
 
             try
@@ -334,10 +368,10 @@ namespace ClassicUO.Renderer.Animations
                     {
                         if (buffer != null)
                         {
-                            ArrayPool<uint>.Shared.Return(buffer);
+                            BufferPool.Return(buffer);
                         }
 
-                        buffer = ArrayPool<uint>.Shared.Rent(count);
+                        buffer = BufferPool.Rent<uint>(count);
                     }
 
                     _animationLoader.DecodeFrame(index, buffer);
@@ -348,7 +382,7 @@ namespace ClassicUO.Renderer.Animations
             {
                 if (buffer != null)
                 {
-                    ArrayPool<uint>.Shared.Return(buffer);
+                    BufferPool.Return(buffer);
                 }
             }
 
@@ -397,25 +431,28 @@ namespace ClassicUO.Renderer.Animations
 
         // ---- anim_atlas_lru: a budgeted LRU over the atlas pages (Tick, once per frame) ----
 
-        private AnimAtlasLruPolicy _lru;
+        private AtlasLruPolicy _lru;
         // (body, action, dir) of the evicted directions not loaded again yet, with the eviction time
         private readonly Dictionary<uint, long> _evictedAt = new Dictionary<uint, long>();
         private long[] _lruUse = Array.Empty<long>();
         private int[] _lruVictims = Array.Empty<int>();
         private long _lruLogAt, _lruLogged = -1;
+        // evicted directions reloading on a worker (no texture yet), for the blink counters
+        private readonly HashSet<SpriteInfo[]> _pendingReloads = new HashSet<SpriteInfo[]>(ReferenceEqualityComparer.Instance);
+        private long _blinkMs = -1;
 
-        /// <summary>Bumped when a page is freed: cached draws that hold atlas textures (MobileFrameCache's Legacy replay) are
-        /// stale.</summary>
-        public static int AtlasEpoch;
+        /// <summary>Changes when any atlas frees a page (<see cref="AtlasPageClock.FreedEpoch"/>): cached draws that hold
+        /// atlas textures (MobileFrameCache's Legacy replay, anim and art) are stale.</summary>
+        public static int AtlasEpoch => AtlasPageClock.FreedEpoch;
 
-        public AnimAtlasLruPolicy Lru => _lru;
+        public AtlasLruPolicy Lru => _lru;
 
         public int AtlasPages => _atlas.TexturesCount;
 
         public long AtlasPageBytes => _atlas.PageBytes;
 
         /// <summary>anim_atlas_lru on: call before the first direction loads.</summary>
-        public void EnableLru(AnimAtlasLruPolicy policy)
+        public void EnableLru(AtlasLruPolicy policy)
         {
             _lru = policy;
             _atlas.TrackPages = true;
@@ -524,7 +561,7 @@ namespace ClassicUO.Renderer.Animations
             PackSpriteMap.Unregister(texture);
             _atlas.RemovePage(index);
             _lru.EvictedPages++;
-            AtlasEpoch++;
+            AtlasPageClock.FreedEpoch++;
             TextureUploads.Changed();
         }
 
@@ -543,7 +580,7 @@ namespace ClassicUO.Renderer.Animations
 
         private void LogLru(long nowMs)
         {
-            long changes = _lru.EvictedPages + _lru.Reloads + _lru.Grows + _lru.Shrinks;
+            long changes = _lru.EvictedPages + _lru.Reloads + _lru.Grows + _lru.Shrinks + _lru.BlinkFrames;
             bool check = false;
 #if CUO_DEVTOOLS
             check = LruCheck;
@@ -559,7 +596,7 @@ namespace ClassicUO.Renderer.Animations
             long mib = _atlas.PageBytes >> 20;
             Log.Info(
                 $"[anim-lru] pages {pages} ({pages * mib} MiB), budget {_lru.BudgetPages} (low {_lru.LowWater}, floor {_lru.FloorPages}, ceiling {_lru.CeilingPages}; page {mib} MiB), " +
-                $"evicted {_lru.EvictedPages} pages / {_lru.EvictedDirections} directions, reloads {_lru.Reloads} (thrash {_lru.ThrashReloads}), grows {_lru.Grows}, shrinks {_lru.Shrinks}"
+                $"evicted {_lru.EvictedPages} pages / {_lru.EvictedDirections} directions, reloads {_lru.Reloads} (thrash {_lru.ThrashReloads}, async {_lru.AsyncReloads}, blink frames {_lru.BlinkFrames}), grows {_lru.Grows}, shrinks {_lru.Shrinks}"
             );
 #if CUO_DEVTOOLS
             if (check)
@@ -570,7 +607,7 @@ namespace ClassicUO.Renderer.Animations
         }
 
 #if CUO_DEVTOOLS
-        // CLEANUP(release): CUO_ANIM_LRU_CHECK: an evicted direction loads again with the same frames (count, size, centre),
+        // CUO_ANIM_LRU_CHECK: an evicted direction loads again with the same frames (count, size, centre),
         // and no frame or recorded draw names a freed page
         public static bool LruCheck = Environment.GetEnvironmentVariable("CUO_ANIM_LRU_CHECK") == "1";
 
@@ -649,6 +686,13 @@ namespace ClassicUO.Renderer.Animations
         private const double DrainBudgetMs = 2, DrainWindowMs = 8;
         private long _drainWindowStart, _drainSpent;
 
+        /// <summary>Finished directions the upload budget left for the next drain window: the Stopwatch time that window
+        /// starts (0: none left). No completion signal comes for them, so asset_ready_wake schedules the present at that
+        /// time instead of waiting for its fallback.</summary>
+        public long DeferredDrainTimestamp => _queue.HasReady && _drainSpent >= (long)(DrainBudgetMs * Stopwatch.Frequency / 1000)
+            ? _drainWindowStart + (long)(DrainWindowMs * Stopwatch.Frequency / 1000) + 1
+            : 0;
+
         // main thread: atlas uploads and picker masks for the directions the workers finished
         private void DrainReady()
         {
@@ -682,6 +726,8 @@ namespace ClassicUO.Renderer.Animations
 
             Interlocked.Decrement(ref _pendingJobs);
 
+            _pendingReloads.Remove(job.Sprites);
+
             if (!_pendingSprites.Remove(job.Sprites))
             {
                 // superseded by a sync load of the same direction (already uploaded, with its masks): drop the result
@@ -690,8 +736,6 @@ namespace ClassicUO.Renderer.Animations
 
                 return;
             }
-
-            _bodyDrawn[job.Body] = true;
 
             try
             {
@@ -722,6 +766,7 @@ namespace ClassicUO.Renderer.Animations
             Interlocked.Decrement(ref _pendingJobs);
             job.Buffers.ReturnAll();
             _pendingSprites.Remove(job.Sprites);
+            _pendingReloads.Remove(job.Sprites);
             ForgetCached(job);
         }
 
@@ -775,7 +820,7 @@ namespace ClassicUO.Renderer.Animations
             public readonly byte Action, Dir;
             public readonly AnimDirEntry Entry;
             public readonly SpriteInfo[] Sprites;
-            public readonly FrameBuffers Buffers; // rented from ArrayPool<uint>.Shared; returned by Upload, ReturnAll or Decode's failure
+            public readonly FrameBuffers Buffers; // rented from the shared family (BufferPool.RentShared); returned by Upload, ReturnAll or Decode's failure
 
             public DirectionJob(Animations owner, ushort body, byte action, byte dir, AnimDirEntry entry, SpriteInfo[] sprites)
             {
@@ -785,7 +830,7 @@ namespace ClassicUO.Renderer.Animations
                 Dir = dir;
                 Entry = entry;
                 Sprites = sprites;
-                Buffers = new FrameBuffers(sprites.Length, ArrayPool<uint>.Shared);
+                Buffers = new FrameBuffers(sprites.Length, SharedFamilyPool<uint>.Instance);
             }
 
             public override void Execute()

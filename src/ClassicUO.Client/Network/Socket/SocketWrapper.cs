@@ -25,14 +25,60 @@ abstract class SocketWrapper : IDisposable
     /// </summary>
     public abstract int Read(byte[] buffer);
 
+    private byte[] _limitScratch, _sendScratch;
+
+    /// <summary>
+    /// Reads at most <paramref name="count"/> bytes into <paramref name="buffer"/> (net_ring: what still fits in the receive
+    /// ring). The base version goes through an exact-size scratch array; TcpSocketWrapper reads in place.
+    /// </summary>
+    public virtual int Read(byte[] buffer, int count)
+    {
+        if (count >= buffer.Length)
+        {
+            return Read(buffer);
+        }
+
+        if (_limitScratch == null || _limitScratch.Length != count)
+        {
+            _limitScratch = new byte[count];
+        }
+
+        int n = Read(_limitScratch);
+        Array.Copy(_limitScratch, buffer, n);
+
+        return n;
+    }
+
+    /// <summary>Sends every byte of <paramref name="data"/> (net_ring: straight from the send ring). The base version copies through a 4 KB array.</summary>
+    public virtual void Send(ReadOnlySpan<byte> data)
+    {
+        _sendScratch ??= new byte[4096];
+
+        while (!data.IsEmpty)
+        {
+            int n = Math.Min(data.Length, _sendScratch.Length);
+            data.Slice(0, n).CopyTo(_sendScratch);
+            Send(_sendScratch, 0, n);
+            data = data.Slice(n);
+        }
+    }
+
     /// <summary>Bytes ready to read (diagnostics only).</summary>
     public virtual int Available => 0;
 
     /// <summary>
-    /// event_loop (Windows): signal <paramref name="evt"/> when the connected socket becomes readable or closes
+    /// event loop (Windows): signal <paramref name="evt"/> when the connected socket becomes readable or closes
     /// (WSAEventSelect). False when not connected or not supported; the caller retries on a later frame.
     /// </summary>
     public virtual bool TryEventSelect(IntPtr evt) => false;
+
+    /// <summary>event loop (Linux epoll, macOS kqueue): the connected socket's file descriptor. False on Windows or when not connected.</summary>
+    public virtual bool TryGetPollFd(out int fd)
+    {
+        fd = -1;
+
+        return false;
+    }
 
     public abstract void Disconnect();
 

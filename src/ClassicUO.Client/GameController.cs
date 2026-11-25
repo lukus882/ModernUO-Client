@@ -34,12 +34,12 @@ namespace ClassicUO
         private bool _ignoreNextTextInput;
         private readonly float[] _intervalFixedUpdate = new float[2];
         private double _totalElapsed, _currentFpsTime;
+        private long _drawStartTs;
         private uint _totalFrames;
         private UltimaBatcher2D _uoSpriteBatch;
         private RenderTargets _renderTargets = new();
         private readonly RenderLists _renderLists = new();
         private bool _suppressedDraw;
-        private bool _pluginsInitialized = false;
         private bool _loggedWorldTexture;
         private IntPtr _gpuDevice;
         private GpuWorldRenderer _gpuWorld;
@@ -47,7 +47,7 @@ namespace ClassicUO
         private string _worldShotPath;
         private float _displayScale;
 
-        public GameController(IPluginHost pluginHost)
+        public GameController()
         {
             GraphicManager = new GraphicsDeviceManager(this);
 
@@ -59,6 +59,8 @@ namespace ClassicUO
 
             GraphicManager.PreferredDepthStencilFormat = DepthFormat.Depth24Stencil8;
             GraphicManager.SynchronizeWithVerticalRetrace = Settings.GlobalSettings.VSync;
+            // before Run creates the device: FNA3D reads it there
+            ApplyMailboxHint();
 
             Window.ClientSizeChanged += WindowOnClientSizeChanged;
             Window.AllowUserResizing = true;
@@ -67,26 +69,31 @@ namespace ClassicUO
 
             IsFixedTimeStep = false; // Settings.GlobalSettings.FixedTimeStep;
             TargetElapsedTime = TimeSpan.FromMilliseconds(1000.0 / 250.0);
-            PluginHost = pluginHost;
         }
 
         public Scene Scene { get; private set; }
         public AudioManager Audio { get; private set; }
-        public UltimaOnline UO { get; } = new UltimaOnline();
-        public IPluginHost PluginHost { get; private set; }
+        public UltimaOnline UO { get; private set; } = new UltimaOnline();
         public GraphicsDeviceManager GraphicManager { get; }
 
         public Rectangle ClientBounds
         {
             get
             {
-                var window_rectangle = Window.ClientBounds;
-                return new Rectangle(
-                    window_rectangle.X,
-                    window_rectangle.Y,
-                    (int)((float)(window_rectangle.Width) / DpiScale),
-                    (int)((float)(window_rectangle.Height) / DpiScale)
-                );
+                GameWindow window = Window;
+
+                if (window == null)
+                {
+                    return _clientBoundsForTests; // a controller from CreateForTests has no window
+                }
+
+                if (_geometry.UiWidth == 0)
+                {
+                    RefreshGeometry();
+                }
+
+                // the UI target's size (RenderGeometry): the back buffer in UI units, rounded, not truncated
+                return new Rectangle(_windowX, _windowY, _geometry.UiWidth, _geometry.UiHeight);
             }
         }
 
@@ -99,58 +106,71 @@ namespace ClassicUO
             _queuedActions.Add(Time.Ticks + time, action);
         }
 
-        // ---- event_loop (evloop-1 arm A) ----
+        // ---- event loop (evloop-1 arm A; baked in after quiet-1115) ----
 #if CUO_DEVTOOLS
-        // CLEANUP(release): the jobs' override of the settings (CUO_EVENT_LOOP=1|0, CUO_EVENT_LOOP_MAX_WAIT_MS)
-        private static readonly bool? _eventLoopEnv = Environment.GetEnvironmentVariable("CUO_EVENT_LOOP") switch
-        {
-            "1" => true,
-            "0" => false,
-            _ => null
-        };
-        private static readonly int _eventLoopMaxWaitEnv = int.TryParse(Environment.GetEnvironmentVariable("CUO_EVENT_LOOP_MAX_WAIT_MS"), out var mw) && mw > 0 ? mw : 0;
         private static readonly int _fpsEnv = int.TryParse(Environment.GetEnvironmentVariable("CUO_FPS"), out var fe) && fe > 0 ? fe : 0;
-#else
-        private static readonly bool? _eventLoopEnv = null;
-        private const int _eventLoopMaxWaitEnv = 0;
+        // CUO_LOOP_LEGACY=1: the legacy loop on Windows too, so its paths can be measured (they run off Windows and during a
+        // late-wake backoff)
+        private static readonly bool _forceLegacyLoop = Environment.GetEnvironmentVariable("CUO_LOOP_LEGACY") == "1";
 #endif
 
         private LoopWaiter _waiter;
+        private LoopWaiterKind _waiterKind;
         private bool _waiterTried;
+
+        private static bool EventLoopMacOS
+        {
+            get
+            {
+#if CUO_DEVTOOLS
+                string env = Environment.GetEnvironmentVariable("CUO_EVENT_LOOP_MACOS");
+
+                if (env == "1" || env == "0")
+                {
+                    return env == "1";
+                }
+#endif
+                return Settings.GlobalSettings.EventLoopMacOS;
+            }
+        }
+
         private readonly LateWakeMonitor _lateWake = new LateWakeMonitor();
         private LoopMode _tickMode, _loggedMode = (LoopMode)(-1);
         private double _tickInterval;
         private bool _tickDrawSkipped;
         private long _updateStartTs, _lastDrainTs;
-
-        private static bool EventLoopSwitch => _eventLoopEnv ?? Settings.GlobalSettings.EventLoop;
+        private bool _queuedRan;
 
         private LoopMode DecideLoopMode()
         {
-            bool on = EventLoopSwitch;
-
-            if (on && !_waiterTried && OperatingSystem.IsWindows())
+            if (!_waiterTried)
             {
                 _waiterTried = true;
-                _waiter = new Win32LoopWaiter();
+                _waiterKind = LoopWaiterFactory.Choose(OperatingSystem.IsWindows(), OperatingSystem.IsLinux(), OperatingSystem.IsMacOS(),
+                    Settings.GlobalSettings.EventLoopLinux, EventLoopMacOS);
+                _waiter = LoopWaiterFactory.Create(_waiterKind, Window.Handle);
 
-                if (_waiter.Ready)
+                if (_waiter is { Ready: true })
                 {
                     Volatile.Write(ref NetClient.SendQueuedWake, _waiter.Wake);
+                    AssetWake.SetWaiter(_waiter);
                 }
             }
 
             if (_waiter != null && _waiter.Ready && _lateWake.Sample(Environment.TickCount64))
             {
-                Log.Warn($"event_loop: waits keep returning late; legacy loop for {_lateWake.CurrentBackoffMs} ms (backoff #{_lateWake.TotalBackoffs})");
+                Log.Warn($"event loop: waits keep returning late; legacy loop for {_lateWake.CurrentBackoffMs} ms (backoff #{_lateWake.TotalBackoffs})");
             }
 
-            var mode = LoopTiming.Decide(on, OperatingSystem.IsWindows(), _waiter?.Ready ?? false, _lateWake.IsSuspended(Environment.TickCount64));
+            var mode = LoopTiming.Decide(_waiterKind != LoopWaiterKind.None, _waiter?.Ready ?? false, _lateWake.IsSuspended(Environment.TickCount64));
+#if CUO_DEVTOOLS
+            if (_forceLegacyLoop) mode = LoopMode.Legacy;
+#endif
 
             if (mode != _loggedMode)
             {
                 _loggedMode = mode;
-                Log.Info($"main loop: {mode}{(mode == LoopMode.Event ? $" ({_waiter.Name})" : on ? " (event_loop on, not available)" : "")}");
+                Log.Info($"main loop: {mode}{(mode == LoopMode.Event ? $" ({_waiter.Name})" : _waiterKind == LoopWaiterKind.None ? $" ({LoopWaiterFactory.NoWaiterReason(OperatingSystem.IsLinux(), OperatingSystem.IsMacOS())})" : " (event loop not available)")}");
                 LoopStats.Mode = mode == LoopMode.Event ? "event" : "legacy";
             }
 
@@ -170,10 +190,51 @@ namespace ClassicUO
 
             if (Scene is GameScene gameScene && UO.World is { InGame: true })
             {
-                ms = Math.Min(ms, LoopTiming.MsUntilPing(_presentOnChange, gameScene.PingDueTick, Time.Ticks, msSinceUpdate));
+                // event_loop_idle_wait: the scene sends the ping from Update when the loop does not, so its deadline is a timer too
+                ms = Math.Min(ms, LoopTiming.MsUntilPing(_presentOnChange || Settings.GlobalSettings.EventLoopIdleWait, gameScene.PingDueTick, Time.Ticks, msSinceUpdate));
             }
 
             return ms;
+        }
+
+        // event_loop_idle_wait: the non-visual work Update polls, gathered right before the wait (LoopDue)
+        private void CollectLoopDue()
+        {
+            LoopDue.Begin();
+
+            if (Scene is GameScene gs && gs.IsLoaded && !gs.IsDestroyed)
+            {
+                gs.NoteLoopDue();
+            }
+            else
+            {
+                LoopDue.Now(LoopDueSource.NotInGame);
+            }
+
+            double music = Audio?.MsUntilMusicUpdate() ?? double.PositiveInfinity;
+
+            if (music <= 0)
+            {
+                LoopDue.Now(LoopDueSource.Music);
+            }
+            else if (!double.IsPositiveInfinity(music))
+            {
+                LoopDue.At(Time.Ticks + (long)music, LoopDueSource.Music);
+            }
+
+            if ((UO.Arts?.PendingDecodes ?? 0) != 0 || (UO.Texmaps?.PendingDecodes ?? 0) != 0 || (UO.Gumps?.PendingDecodes ?? 0) != 0
+                || (UO.Animations?.PendingDirections ?? 0) != 0)
+            {
+                LoopDue.Now(LoopDueSource.Assets);
+            }
+
+            if (DevBench.Enabled)
+            {
+                LoopDue.Now(LoopDueSource.Driver);
+            }
+#if CUO_DEVTOOLS
+            UO.World?.Ecs?.Driver?.NoteLoopDue();
+#endif
         }
 
         // The wait between frames: at the end of a tick that does not draw (Update) or after the present (EndDraw).
@@ -181,19 +242,45 @@ namespace ClassicUO
         {
             if (_presentOnChange)
             {
-                // present_on_change: a reply that arrived during Update, Draw or Present is read now, not after the wait
+                // present-on-change: a reply that arrived during Update, Draw or Present is read now, not after the wait
                 EventDrain();
                 RefreshChange();
             }
 
             double since = Stopwatch.GetElapsedTime(_updateStartTs).TotalMilliseconds;
-            double maxWait = _eventLoopMaxWaitEnv > 0 ? _eventLoopMaxWaitEnv : Math.Max(1, Settings.GlobalSettings.EventLoopMaxWaitMs);
+            double maxWait = Math.Max(1, Settings.GlobalSettings.EventLoopMaxWaitMs);
+            double timers = MsUntilNextTimer(since);
+            bool idleWait = Settings.GlobalSettings.EventLoopIdleWait, busy = false, byDue = false;
+
+            if (idleWait)
+            {
+                CollectLoopDue();
+                double due = LoopTiming.MsUntilLoopDue(LoopDue.NextTick, Time.Ticks, since, out bool stale);
+                busy = stale || LoopDue.Busy != LoopDueSource.None;
+                maxWait = LoopTiming.MaxWaitMs(true, busy, Settings.GlobalSettings.EventLoopMaxWaitMs, Settings.GlobalSettings.EventLoopIdleMaxWaitMs);
+                byDue = due < timers && due < maxWait;
+                timers = Math.Min(timers, due);
+            }
+
+            // the event loop with the display-rate cap always presents on change (Update), so the grid's own deadline is not needed
             double wait = LoopTiming.WaitMs(
-                _presentOnChange ? MsUntilPresentOnChange()
-                : _displayCapActive ? MsUntilDisplayDraw() : LoopTiming.MsUntilDraw(_tickDrawSkipped, _tickInterval, _totalElapsed, since),
-                MsUntilNextTimer(since),
+                _presentOnChange ? MsUntilPresentOnChange() : LoopTiming.MsUntilDraw(_tickDrawSkipped, _tickInterval, _totalElapsed, since),
+                timers,
                 maxWait
             );
+#if CUO_DEVTOOLS
+            if (LoopIdleCheck.On)
+            {
+                LoopIdleCheck.Wait(Stopwatch.GetTimestamp(), Math.Max(1, Settings.GlobalSettings.EventLoopMaxWaitMs), _queuedRan, wait, busy,
+                    idleWait ? LoopDue.Busy : LoopDueSource.None, byDue && wait >= timers - LoopTiming.DrawSlackMs, wait >= maxWait, LoopDue.NextTick, LoopDue.NextSource);
+                LoopIdleCheck.Woke(false);
+            }
+
+            if (ClassicUO.Game.UI.Gumps.WorldMapIdleCheck.On)
+            {
+                ClassicUO.Game.UI.Gumps.WorldMapIdleCheck.Planned(idleWait && byDue && wait >= timers - LoopTiming.DrawSlackMs && (LoopDue.NextSource & LoopDueSource.WorldMap) != 0);
+            }
+#endif
 
             if (wait <= 0)
             {
@@ -208,6 +295,13 @@ namespace ClassicUO
             long start = Stopwatch.GetTimestamp();
             var reason = _waiter.Wait(wait);
             long end = Stopwatch.GetTimestamp();
+#if CUO_DEVTOOLS
+            if (LoopIdleCheck.On) LoopIdleCheck.Woke(reason == WakeReason.Timer);
+            if (ClassicUO.Game.UI.Gumps.WorldMapIdleCheck.On) ClassicUO.Game.UI.Gumps.WorldMapIdleCheck.Woke(reason == WakeReason.Timer);
+#endif
+#if CUO_DEVTOOLS
+            if (VsyncPresentCheck.On) VsyncPresentCheck.Wait();
+#endif
             double waited = (end - start) * 1000.0 / Stopwatch.Frequency;
             bool timed = reason == WakeReason.Timer;
             bool late = timed && LateWakeMonitor.IsLate(waited - wait);
@@ -218,11 +312,10 @@ namespace ClassicUO
             }
             else if (reason != WakeReason.Wake)
             {
-                // present_on_change: every net or input wake (and a failed wait) counts as a change (conservative). A Wake is a
+                // present-on-change: every net or input wake (and a failed wait) counts as a change (conservative). A Wake is a
                 // queued send (NetClient.SendQueuedWake): it changes nothing on screen, and counting it drew a frame right after
                 // every ping, so the reply landed during that Draw and waited a whole interval (bench-000791).
                 _changePending = true;
-                _changeWhy |= ChangeReason.Wake;
             }
 
             FrameStats.Inc(FrameCounter.LoopWaits);
@@ -258,7 +351,11 @@ namespace ClassicUO
             SetRefreshRate(Settings.GlobalSettings.FPS);
 
             _uoSpriteBatch = new UltimaBatcher2D(GraphicsDevice);
-            GraphicsDevice.DeviceReset += (_, _) => _uiCache.Invalidate();
+            GraphicsDevice.DeviceReset += (_, _) =>
+            {
+                _uiCache.Invalidate();
+                RefreshPresentMode();
+            };
 
             _filter = HandleSdlEvent;
             SDL_SetEventFilter(_filter, IntPtr.Zero);
@@ -275,10 +372,19 @@ namespace ClassicUO
             base.LoadContent();
 
             _gpuDevice = GpuInterop.GetDevice(GraphicsDevice);
+            RefreshPresentMode();
+            Log.Info($"present mode {_presentMode} (vsync {GraphicManager.SynchronizeWithVerticalRetrace}, vsync_mailbox {Settings.GlobalSettings.VsyncMailbox})");
             Log.Info($"SDL3 {GpuInterop.GetSdlRevision()}");
             Log.Trace(_gpuDevice != IntPtr.Zero
                 ? $"SDL_GPU device 0x{_gpuDevice:X}: driver={GpuInterop.GetDriverName(_gpuDevice)} shaders={GpuInterop.GetShaderFormats(_gpuDevice)}"
                 : "FNA3D is not on the SDL_GPU driver; GPU interop disabled");
+
+            // P-8: the world map texture is Bgra5551 where the device samples it. FNA3D's D3D11 (DXGI B5G5R5A1, Windows 8+)
+            // and OpenGL (GL_RGB5_A1) drivers always do; on SDL_GPU it is optional (Metal on Intel Macs lacks it)
+            Game.UI.Gumps.WorldMapImage.Use16Bit = _gpuDevice == IntPtr.Zero || SDL_GPUTextureSupportsFormat(
+                _gpuDevice, SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_B5G5R5A1_UNORM, SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER);
+            Log.Info($"world map texture format: {(Game.UI.Gumps.WorldMapImage.Use16Bit ? "Bgra5551" : "Color")}");
 
             Fonts.Initialize(GraphicsDevice);
             SolidColorTextureCache.Initialize(GraphicsDevice);
@@ -295,37 +401,26 @@ namespace ClassicUO
             // fails, auto uses Legacy for the session and forced gpu exits (0xDEAF)
             RendererStartup.AfterDevice(GraphicsDevice, _gpuDevice, CreateStartupGpuWorld);
             Audio.Initialize();
-            // TODO: temporary fix to avoid crash when laoding plugins
             Settings.GlobalSettings.Encryption = (byte) NetClient.Socket.Load(UO.FileManager.Version, (EncryptionType) Settings.GlobalSettings.Encryption);
-
-            Log.Trace("Loading plugins...");
-            PluginHost?.Initialize();
-
-            foreach (string p in Settings.GlobalSettings.Plugins)
-            {
-                Plugin.Create(p);
-            }
-            _pluginsInitialized = true;
-
-            Log.Trace("Done!");
 
             SetScene(new LoginScene(UO.World));
 #endif
             SetWindowPositionBySettings();
+            LogDisplayAndAdapter();
         }
 
         protected override void UnloadContent()
         {
             SDL_GetWindowBordersSize(Window.Handle, out int top, out int left, out _, out _);
 
+            // negative on a monitor left of or above the primary (WindowPlacement)
             Settings.GlobalSettings.WindowPosition = new Point(
-                Math.Max(0, Window.ClientBounds.X - left),
-                Math.Max(0, Window.ClientBounds.Y - top)
+                Window.ClientBounds.X - left,
+                Window.ClientBounds.Y - top
             );
 
             Audio?.StopMusic();
             Settings.GlobalSettings.Save();
-            Plugin.OnClosing();
 
 #if CUO_DEVTOOLS
             Network.OplDebounceCheck.LogSummary(Network.OplRequestQueue.Budget, "exit");
@@ -343,6 +438,11 @@ namespace ClassicUO
         {
             _windowTitle = title;
             _titleShowsLegacy = !Settings.GlobalSettings.UseGpuWorldRenderer;
+
+            if (Window == null)
+            {
+                return; // a controller from CreateForTests has no window
+            }
 
             // dev builds say so in the title, so nobody mistakes Compatibility frames for the Gpu renderer's
 #if CUO_DEVTOOLS
@@ -371,6 +471,26 @@ namespace ClassicUO
 
         private string _windowTitle;
         private bool _titleShowsLegacy;
+
+        /// <summary>
+        /// Test seam (see Client.UseForTests): a controller without a window, graphics device or game loop; its constructor is
+        /// not run. It carries <paramref name="uo"/>, a silent AudioManager, no scene and 1024x768 ClientBounds.
+        /// </summary>
+        internal static GameController CreateForTests(UltimaOnline uo)
+        {
+            var game = (GameController)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GameController));
+            game.UO = uo;
+            game._clientBoundsForTests = new Rectangle(0, 0, 1024, 768);
+            game.Audio = AudioManager.CreateSilentForTests();
+
+            return game;
+        }
+
+        // ClientBounds of a controller from CreateForTests (no window)
+        private Rectangle _clientBoundsForTests;
+
+        /// <summary>Test seam: makes <paramref name="scene"/> current without loading it (no UI, no music).</summary>
+        internal void SetSceneForTests(Scene scene) => Scene = scene;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public T GetScene<T>() where T : Scene
@@ -450,7 +570,7 @@ namespace ClassicUO
         public void SetRefreshRate(int rate)
         {
 #if CUO_DEVTOOLS
-            // CLEANUP(release): CUO_FPS=<n> caps a driver session (started with -fps 0) so the evloop-1 gates exercise the
+            // CUO_FPS=<n> caps a driver session (started with -fps 0) so the evloop-1 gates exercise the
             // event loop's waits
             if (_fpsEnv > 0)
             {
@@ -526,7 +646,12 @@ namespace ClassicUO
             GraphicManager.PreferredBackBufferWidth = width;
             GraphicManager.PreferredBackBufferHeight = height;
             GraphicManager.ApplyChanges();
+            RefreshGeometry();
         }
+
+        // The windowed state before going borderless at runtime, restored when the border comes back.
+        private Rectangle? _windowedBeforeBorderless;
+        private bool _maximizedBeforeBorderless;
 
         public void SetWindowBorderless(bool borderless)
         {
@@ -542,37 +667,72 @@ namespace ClassicUO
                 return;
             }
 
-            SDL_SetWindowBordered(
-                Window.Handle,
-                !borderless
-            );
-            SDL_DisplayMode* displayMode = (SDL_DisplayMode * )SDL_GetCurrentDisplayMode(
-                SDL_GetDisplayForWindow(Window.Handle)
-            );
-
-            int width = displayMode->w;
-            int height = displayMode->h;
+            uint display = SDL_GetDisplayForWindow(Window.Handle);
 
             if (borderless)
             {
-                SetWindowSize(width, height);
-                SDL_GetDisplayUsableBounds(
-                    SDL_GetDisplayForWindow(Window.Handle),
-                    out SDL_Rect rect
-                );
-                SDL_SetWindowPosition(Window.Handle, rect.x, rect.y);
+                _maximizedBeforeBorderless = (flags & SDL_WindowFlags.SDL_WINDOW_MAXIMIZED) != 0;
+
+                // A maximized window keeps its maximized rectangle when the caption goes away: Windows then shows the
+                // content below where the client area starts (the mouse is off by the caption height), and SDL defers
+                // the size and position below until the window is restored. So restore it first.
+                if (_maximizedBeforeBorderless)
+                {
+                    SDL_RestoreWindow(Window.Handle);
+                    SDL_SyncWindow(Window.Handle);
+                }
+                else
+                {
+                    SDL_GetWindowPosition(Window.Handle, out int wx, out int wy);
+                    SDL_GetWindowSize(Window.Handle, out int ww, out int wh);
+                    _windowedBeforeBorderless = new Rectangle(wx, wy, ww, wh);
+                }
+
+                SDL_SetWindowBordered(Window.Handle, false);
+                SDL_GetDisplayBounds(display, out SDL_Rect bounds);
+                SDL_SetWindowSize(Window.Handle, bounds.w, bounds.h);
+                SDL_SetWindowPosition(Window.Handle, bounds.x, bounds.y);
             }
             else
             {
-                SDL_GetWindowBordersSize(Window.Handle, out int top, out _, out int bottom, out _);
+                SDL_SetWindowBordered(Window.Handle, true);
 
-                SetWindowSize(width, height - (top - bottom));
-                SetWindowPositionBySettings();
+                if (_windowedBeforeBorderless is { } before && !_maximizedBeforeBorderless)
+                {
+                    SDL_SetWindowSize(Window.Handle, before.Width, before.Height);
+                    SDL_SetWindowPosition(Window.Handle, before.X, before.Y);
+                }
+                else
+                {
+                    // Started borderless, or maximized before: fill the usable area with the border back.
+                    SDL_MaximizeWindow(Window.Handle);
+                }
+
+                _windowedBeforeBorderless = null;
+                _maximizedBeforeBorderless = false;
             }
+
+            SDL_SyncWindow(Window.Handle);
+            ApplyWindowPixelSize();
+        }
+
+        // The back buffer (and the UI target sized from it) must match the window's real client area: FNA presents the
+        // back buffer stretched over it, and Mouse maps window coordinates through it. FNA forwards the resize event only
+        // while the window has focus, so a change made here (or with the window unfocused) is applied directly.
+        private void ApplyWindowPixelSize()
+        {
+            SDL_GetWindowSizeInPixels(Window.Handle, out int width, out int height);
+
+            if (width <= 0 || height <= 0)
+            {
+                return;
+            }
+
+            SetWindowSize(width, height);
 
             WorldViewportGump viewport = UIManager.GetGump<WorldViewportGump>();
 
-            if (viewport != null && ProfileManager.CurrentProfile.GameWindowFullSize)
+            if (viewport != null && ProfileManager.CurrentProfile != null && ProfileManager.CurrentProfile.GameWindowFullSize)
             {
                 viewport.ResizeGameWindow(new Point(width, height));
                 viewport.X = -5;
@@ -587,6 +747,7 @@ namespace ClassicUO
             GraphicManager.PreferredBackBufferWidth = Client.Game.Window.ClientBounds.Width;
             GraphicManager.PreferredBackBufferHeight = Client.Game.Window.ClientBounds.Height;
             GraphicManager.ApplyChanges();
+            RefreshGeometry();
         }
 
         public bool IsWindowMaximized()
@@ -601,52 +762,6 @@ namespace ClassicUO
             SDL_RestoreWindow(Window.Handle);
         }
 
-        public void SetWindowPositionBySettings()
-        {
-            var borderSizesRetrieved = SDL_GetWindowBordersSize(Window.Handle, out int top, out int left, out _, out _);
-
-            if (!borderSizesRetrieved)
-            {
-                top = 0;
-                left = 0;
-            }
-
-            if (Settings.GlobalSettings.WindowPosition.HasValue)
-            {
-                int x = left + Settings.GlobalSettings.WindowPosition.Value.X;
-                int y = top + Settings.GlobalSettings.WindowPosition.Value.Y;
-                x = Math.Max(0, x);
-                y = Math.Max(0, y);
-
-                SDL_Point desiredStartPoint = new() { x = x, y = y };
-                var displayId = SDL_GetDisplayForPoint(ref desiredStartPoint);
-                if (displayId <= 0)
-                {
-                    // Make sure the window is actually in view and not out of bounds
-                    SetWindowPosition(left, top);
-                }
-
-                var boundsRetrieved = SDL_GetDisplayUsableBounds(displayId, out SDL_Rect displayBounds);
-                if (!boundsRetrieved)
-                {
-                    return; // we have no clue - the user is unfortunately on their own
-                }
-
-                if (x < displayBounds.x || x >= displayBounds.x + displayBounds.w)
-                {
-                    // Make sure the window is actually in view and not out of bounds
-                    x = left + displayBounds.x;
-                }
-
-                if (y < displayBounds.y || y >= displayBounds.y + displayBounds.h)
-                {
-                    y = top + displayBounds.y;
-                }
-
-                SetWindowPosition(x, y);
-            }
-        }
-
         // L1: the per-frame network drain. CUO_NET_CAP_BYTES / CUO_NET_CAP_PACKETS override the caps for measurements
         // (CUO_NET_CAP_BYTES=1 reads one 4 KB slice per frame, as before the drain loop).
         private static readonly int _netCapBytes = int.TryParse(Environment.GetEnvironmentVariable("CUO_NET_CAP_BYTES"), out var cb) && cb > 0 ? cb : NetClient.DefaultFrameByteCap;
@@ -657,11 +772,34 @@ namespace ClassicUO
 
         private int ParseSlice(ArraySegment<byte> data) => PacketHandlers.Handler.ParsePackets(NetClient.Socket, UO.World, data);
 
+        private uint _poolTrimTick;
+
+        // set by the event filter, which may run on another thread; read on the main thread in Update
+        private volatile bool _windowSizeDirty;
+
+        private void SyncBackBufferToWindow()
+        {
+            _windowSizeDirty = false;
+            SDL_GetWindowSizeInPixels(Window.Handle, out int width, out int height);
+
+            if (width > 0 && height > 0
+                && (width != GraphicManager.PreferredBackBufferWidth || height != GraphicManager.PreferredBackBufferHeight))
+            {
+                WindowOnClientSizeChanged(width, height);
+            }
+        }
+
         protected override void Update(GameTime gameTime)
         {
 #if CUO_DEVTOOLS
             if (Diagnostics.On) Diagnostics.Update();
 #endif
+            RenderInfoCheck();
+
+            if (_windowSizeDirty)
+            {
+                SyncBackBufferToWindow();
+            }
             FrameStats.Begin(FramePhase.Update);
             FrameStats.Inc(FrameCounter.LoopTicks);
             _updateStartTs = Stopwatch.GetTimestamp();
@@ -672,6 +810,14 @@ namespace ClassicUO
                 LoopStats.NoteTick();
                 LoopStats.NoteUpdateStart(SDL_GetTicksNS());
             }
+#if CUO_DEVTOOLS
+            if (LoopIdleCheck.On)
+            {
+                LoopIdleCheck.UpdateStart(_updateStartTs, (uint)gameTime.TotalGameTime.TotalMilliseconds, Settings.GlobalSettings.EventLoopIdleWait,
+                    Settings.GlobalSettings.EventLoopIdleWait && _tickMode == LoopMode.Event, Math.Max(1, Settings.GlobalSettings.EventLoopMaxWaitMs),
+                    Audio?.MusicStarved ?? false);
+            }
+#endif
 
             if (Profiler.InContext(Profiler.ProfilerContext.OUT_OF_CONTEXT))
             {
@@ -679,16 +825,33 @@ namespace ClassicUO
             }
 
             Time.Ticks = (uint)gameTime.TotalGameTime.TotalMilliseconds;
+#if CUO_DEVTOOLS
+            // net-rework parity harness (CUO_NET_CAPTURE / CUO_NET_REPLAY / CUO_NET_TRACE_OUT); a replay sets the frame clock
+            if (Network.Harness.NetHarness.On) Network.Harness.NetHarness.Frame();
+#endif
             Time.Delta = (float)gameTime.ElapsedGameTime.TotalSeconds;
+
+            // the large buffer pool keeps free buffers up to its per-use caps (LargePoolCaps); General and Page ones idle for
+            // 180 s go back to the GC, Region ones stay (one teleport's swap set)
+            if (Time.Ticks - _poolTrimTick >= 5000)
+            {
+                _poolTrimTick = Time.Ticks;
+                Uo.Buffers.LargeBufferPool.TrimIdle(Uo.Buffers.LargeBufferPool.DefaultIdleMs);
+            }
+
             VisualDue.BeginUpdate();
-            VisualDue.Tracking = AnimDueTracking;
+            VisualDue.Tracking = LoopTiming.TracksVisualDue(_tickMode, _displayCapActive);
             Time.Frame++;
             _totalUpdates++;
             // art_container_prefetch: last frame's art upload/prefetch allowance ends here (Map.UpdateLoading grants the next)
             UO.Arts?.AdvanceFrame();
-            // anim_atlas_lru: the page clock, and with the switch on the budget and evictions (nothing holds atlas textures
-            // between frames except MobileFrameCache's Legacy replays, which check Animations.AtlasEpoch)
-            UO.Animations?.Tick(ClassicUO.Renderer.Animations.AtlasPageClock.MonotonicMs(), FocusRule.IsInactive(IsActive, FocusRule.Automation, FocusRule.ForceInactive));
+            // anim_atlas_lru / atlas_lru: the page clock, and with the switches on the budgets and evictions, before anything
+            // is drawn. Holders of atlas textures between frames check AtlasPageClock.FreedEpoch (MobileFrameCache's Legacy
+            // replays, Legacy chunk meshes, Map's art waits) or IsDisposed (RenderedText's quad runs, recorded UI passes).
+            long atlasNowMs = ClassicUO.Renderer.Animations.AtlasPageClock.MonotonicMs();
+            bool atlasUnfocused = FocusRule.IsInactive(IsActive, FocusRule.Automation, FocusRule.ForceInactive);
+            UO.Animations?.Tick(atlasNowMs, atlasUnfocused);
+            AtlasLruSetup.Tick(UO, atlasNowMs, atlasUnfocused);
 
             // the renderer can be switched at runtime (-worldrenderer command, DevBench world:legacy)
             if (_titleShowsLegacy == Settings.GlobalSettings.UseGpuWorldRenderer)
@@ -696,6 +859,7 @@ namespace ClassicUO
                 SetWindowTitle(_windowTitle);
             }
 
+            RefreshGeometry();
             Mouse.Update();
 
             FrameStats.Begin(FramePhase.Packets);
@@ -746,15 +910,12 @@ namespace ClassicUO
                 FrameStats.Add(FrameCounter.NetBytes, NetClient.Socket.LastDrainBytes);
                 FrameStats.Add(FrameCounter.NetSlices, NetClient.Socket.LastDrainSlices);
                 FrameStats.Add(FrameCounter.NetPackets, packetsCount);
+                FrameStats.NoteDrainCap(NetClient.Socket.LastDrainCap, NetClient.Socket.LastDrainRemaining);
             }
 
             NetClient.Socket.Statistics.TotalPacketsReceived += (uint)packetsCount;
             if (_tickMode != LoopMode.Event) NetClient.Socket.Flush();
             FrameStats.End(FramePhase.Packets);
-
-            FrameStats.Begin(FramePhase.PluginTick);
-            Plugin.Tick();
-            FrameStats.End(FramePhase.PluginTick);
 
             if (Scene != null && Scene.IsLoaded && !Scene.IsDestroyed)
             {
@@ -778,6 +939,7 @@ namespace ClassicUO
             {
                 CUOEnviroment.CurrentRefreshRate = (uint)(_totalFrames * 1000.0 / _currentFpsTime);
                 CUOEnviroment.CurrentLoopRate = (uint)(_totalUpdates * 1000.0 / _currentFpsTime);
+                CUOEnviroment.ShownRefreshRate = FpsDisplay.Shown(CUOEnviroment.CurrentRefreshRate, _displayCapActive, _displayHz, Settings.GlobalSettings.FPS);
 
                 _totalFrames = 0;
                 _totalUpdates = 0;
@@ -788,24 +950,21 @@ namespace ClassicUO
             bool inactive = FocusRule.IsInactive(IsActive, FocusRule.Automation, FocusRule.ForceInactive)
                 && ProfileManager.CurrentProfile != null
                 && (ProfileManager.CurrentProfile.ReduceFPSWhenInactive || FocusRule.ForceInactive);
-            double x = _intervalFixedUpdate[inactive ? 1 : 0];
+            double x = PresentModeRule.CapInterval(_intervalFixedUpdate[inactive ? 1 : 0], _presentMode, _displayHz);
             _suppressedDraw = false;
             bool minimized = IsMinimizedForDrawSkip();
             _tickInterval = x;
             _tickDrawSkipped = minimized;
             bool displayDue = DisplayDrawDue(inactive, minimized);
-            _presentOnChange = _tickMode == LoopMode.Event && _displayCapActive && PresentOnChangeSwitch;
+            // present on change (evloop-2, baked in after quiet-1115) runs wherever the event loop and the display-rate cap both
+            // run; an fps cap, an inactive or minimized window, the legacy loop and vsync on (unless vsync_present_on_change or
+            // mailbox mode) keep their own cadence below
+            _presentOnChange = _tickMode == LoopMode.Event && _displayCapActive;
 
             if (_presentOnChange)
             {
-                displayDue = PresentOnChangeDue(displayDue);
+                displayDue = PresentOnChangeDue();
             }
-#if CUO_DEVTOOLS
-            else if (PresentChangeCheck.On)
-            {
-                PresentChangeCheck.Tick(Stopwatch.GetTimestamp(), false, displayDue, displayDue, false, _displayPeriod);
-            }
-#endif
 
             _displayDrawDue = displayDue;
             ServicePing(displayDue);
@@ -835,6 +994,10 @@ namespace ClassicUO
                 {
                     _suppressedDraw = true;
                     SuppressDraw();
+
+                    // the event loop waits in EventLoopWait. The legacy loop spins here on purpose (owner, 2026-11-19): a 1 ms
+                    // sleep raised its ping RTT p50 from 0.14 to 3.0 ms (bench-000905); the CPU fix is the event loop's
+                    // wait on every OS, not a sleep
                 }
             }
             else if (x <= 0)
@@ -872,6 +1035,14 @@ namespace ClassicUO
 #if CUO_DEVTOOLS
             // Shadow the original draw decision on the same loop input, including the original cap/minimized policies.
             if (PresentCapCheck.On) PresentCapCheck.OldDecision(!_suppressedDraw || _displayCapActive);
+            if (VsyncPresentCheck.On)
+            {
+                bool vsync = GraphicManager.SynchronizeWithVerticalRetrace;
+                bool engaged = _presentOnChange && vsync;
+                VsyncPresentCheck.Update(Stopwatch.GetTimestamp(), Settings.GlobalSettings.VsyncPresentOnChange, vsync, _presentMode == PresentModeKind.Mailbox, engaged, _displayHz, _displayPeriod);
+                // engaged, the old vsync path drew every tick (it is engaged only when not minimized)
+                VsyncPresentCheck.Decision(engaged || !_suppressedDraw, !_suppressedDraw, displayDue);
+            }
 #endif
             UO.GameCursor?.Update();
             Audio?.Update();
@@ -882,16 +1053,17 @@ namespace ClassicUO
             }
 
 
-            // event_loop on: every due action (one Update per frame or wake); off: one per Update, as before
-            if (_queuedActions.RunDue(Time.Ticks, drainAll: EventLoopSwitch) > 0)
+            // every due action: one Update per frame or wake, not one per ~1 ms
+            _queuedRan = _queuedActions.RunDue(Time.Ticks) > 0;
+
+            if (_queuedRan)
             {
                 _changePending = true;
-                _changeWhy |= ChangeReason.Actions;
             }
 
             base.Update(gameTime);
 
-            // event_loop: scene/UI/actions can queue sends after the packet phase. Flush before drawing or waiting.
+            // event loop: scene/UI/actions can queue sends after the packet phase. Flush before drawing or waiting.
             if (_tickMode == LoopMode.Event)
             {
                 int flushGeneration = NetClient.Socket.ConnectionGeneration;
@@ -899,9 +1071,8 @@ namespace ClassicUO
 
                 if (NetClient.Socket.ConnectionGeneration != flushGeneration)
                 {
-                    // present_on_change: a failed send ended the connection
+                    // present-on-change: a failed send ended the connection
                     _changePending = true;
-                    _changeWhy |= ChangeReason.Connection;
                 }
             }
 
@@ -918,7 +1089,7 @@ namespace ClassicUO
 
         private bool _pingAfterPresent;
 
-        // present_on_change: the ping goes out from here, after the draw decision, so one due just before a present is held
+        // present-on-change: the ping goes out from here, after the draw decision, so one due just before a present is held
         // until right after it (LoopTiming.HoldPingForPresent). Off: GameScene.Update sends it, as before.
         private void ServicePing(bool drawsNow)
         {
@@ -967,7 +1138,6 @@ namespace ClassicUO
             if (NetClient.Socket.ConnectionGeneration != generation)
             {
                 _changePending = true;
-                _changeWhy |= ChangeReason.Connection;
             }
         }
 
@@ -1008,8 +1178,31 @@ namespace ClassicUO
 
         protected override void Draw(GameTime gameTime)
         {
+            _drawStartTs = Stopwatch.GetTimestamp();
             if (LoopStats.On) LoopStats.NoteDraw();
+            bool assetFallback = AssetWake.FallbackTick != long.MaxValue && Time.Ticks >= AssetWake.FallbackTick;
+            bool assetScheduled = assetFallback && AssetWake.FallbackScheduled;
             BeginPresentedChange();
+            long assetSignalTs = AssetWake.BeginDraw();
+#if CUO_DEVTOOLS
+            if (AssetWakeCheck.On)
+            {
+                AssetWakeCheck.Draw(assetSignalTs, _drawStartTs, DisplayIntervalMs, AssetWake.Enabled,
+                    assetFallback && assetSignalTs == 0 && !assetScheduled, assetScheduled && assetSignalTs == 0);
+                _assetPublishedAtDraw = ClassicUO.Renderer.AssetSignal.PublishedCount;
+            }
+
+            if (LookPrefetch.Check && UO.World is { InGame: true })
+            {
+                LookPrefetchCheck.Draw(UO.World);
+            }
+
+            if (MobileFadeIn.Check && UO.World is { InGame: true })
+            {
+                MobileFadeCheck.Frame();
+            }
+#endif
+            LookPrefetch.BeginDraw();
             VisualDue.BeginDraw();
             FrameStats.Begin(FramePhase.Draw);
             FrameStats.Begin(FramePhase.DrawSetup);
@@ -1018,13 +1211,8 @@ namespace ClassicUO
             // teleport (or a switch back from the developer Legacy mode) holds the last frame in it (WorldSettleGate).
             _renderTargets.PreserveWorldContents = Scene is GameScene;
             _renderTargets.WorldFade = 1f; // GameScene lowers it while there is no world frame yet
-            _renderTargets.UiCache = Settings.GlobalSettings.UiRenderCache;
-            _renderTargets.EnsureSizes(
-                GraphicsDevice,
-                new Rectangle(0, 0, GraphicManager.PreferredBackBufferWidth, GraphicManager.PreferredBackBufferHeight),
-                Scene.Camera.Bounds,
-                DpiScale
-            );
+            RefreshGeometry();
+            _renderTargets.EnsureSizes(GraphicsDevice, _geometry);
 
             if (!_loggedWorldTexture && _gpuDevice != IntPtr.Zero && _renderTargets.WorldRenderTarget != null)
             {
@@ -1053,7 +1241,8 @@ namespace ClassicUO
             if (PresentCapCheck.On) PresentCapCheck.Draw(_displayDrawDue);
 #endif
 
-            GraphicsDevice.Clear(Color.Black);
+            // ui_border_bake: the composite writes every back-buffer pixel opaque (or clears it in the full composite), so
+            // the back buffer needs no clear first
             FrameStats.End(FramePhase.DrawSetup);
 
             if (Scene != null && Scene.IsLoaded && !Scene.IsDestroyed)
@@ -1079,19 +1268,21 @@ namespace ClassicUO
             }
 
             SelectedObject.HealthbarObject = null;
+            SelectedObject.UiSelectedContainerSerial = SelectedObject.SelectedContainer?.Serial ?? 0;
             SelectedObject.SelectedContainer = null;
 
             FrameStats.Begin(FramePhase.UiPass);
             int uiFlushes0 = UltimaBatcher2D.FrameFlushes, uiDrawCalls0 = UltimaBatcher2D.FrameDrawCalls;
             long uiFna0 = UltimaBatcher2D.FrameGpuTicks;
 
-            if (drawUi && _renderTargets.UiCache && _renderTargets.UiCacheRenderTarget is { IsDisposed: false })
+            if (drawUi && _renderTargets.UiCacheRenderTarget is { IsDisposed: false })
             {
                 DrawUiCached();
             }
             else
             {
                 _uiCache.Invalidate();
+                NoteUiChangedEverywhere();
 
                 _uoSpriteBatch.GraphicsDevice.SetRenderTarget(_renderTargets.UiRenderTarget);
                 GraphicsDevice.Clear(Color.Transparent);
@@ -1115,8 +1306,18 @@ namespace ClassicUO
             FrameStats.Begin(FramePhase.Composite);
             _uoSpriteBatch.GraphicsDevice.SetRenderTarget(null);
 
+            long bakedBefore = _renderTargets.BorderBakeState.BakedPixels;
             _renderTargets.Draw(_uoSpriteBatch);
+            FrameStats.Set(FrameCounter.UiBorderBakePx, (int)Math.Min(int.MaxValue, _renderTargets.BorderBakeState.BakedPixels - bakedBefore));
             FrameStats.End(FramePhase.Composite);
+#if CUO_DEVTOOLS
+            Game.Scenes.LightFrameLog.AfterComposite(GraphicsDevice, _renderTargets, GraphicManager.PreferredBackBufferWidth, GraphicManager.PreferredBackBufferHeight);
+            if (Scene is Game.Scenes.GameScene geomScene)
+            {
+                Game.Scenes.GeometryProbe.AfterComposite(this, _renderTargets, geomScene.Camera.Bounds, geomScene.Camera.Zoom);
+            }
+            Game.Scenes.FrameBurst.AfterComposite(GraphicsDevice, _renderTargets, GraphicManager.PreferredBackBufferWidth, GraphicManager.PreferredBackBufferHeight);
+#endif
 
             if (_worldShotPath != null)
             {
@@ -1127,18 +1328,20 @@ namespace ClassicUO
             Profiler.ExitContext(Profiler.ProfilerContext.RENDER_FRAME);
             Profiler.EnterContext(Profiler.ProfilerContext.OUT_OF_CONTEXT);
 
-            FrameStats.Begin(FramePhase.PluginDraw);
-            Plugin.ProcessDrawCmdList(GraphicsDevice);
-            FrameStats.End(FramePhase.PluginDraw);
-
             base.Draw(gameTime);
             VisualDue.EndDraw();
+            EndAssetFrame();
 
             FrameStats.End(FramePhase.Draw);
         }
 
         protected override void EndDraw()
         {
+            // the frame build time (Draw to Present, without the present) for the debug overlay's possible frames/s
+            CUOEnviroment.LastFrameBuildMs = (Stopwatch.GetTimestamp() - _drawStartTs) * 1000.0 / Stopwatch.Frequency;
+#if CUO_DEVTOOLS
+            long presentStart = VsyncPresentCheck.On ? Stopwatch.GetTimestamp() : 0;
+#endif
             if (DevBench.FrameStats)
             {
                 FrameStats.BeforeEndDraw();
@@ -1156,6 +1359,7 @@ namespace ClassicUO
 #if CUO_DEVTOOLS
             PresentedFrameCount++;
             if (PresentCapCheck.On) PresentCapCheck.Present(Stopwatch.GetTimestamp());
+            if (VsyncPresentCheck.On) VsyncPresentCheck.Present(presentStart, Stopwatch.GetTimestamp());
 #endif
 
             if (LoopStats.On)
@@ -1239,31 +1443,15 @@ namespace ClassicUO
 
         private bool HandleSdlEvent(IntPtr userData, SDL_Event* sdlEvent)
         {
-            // present_on_change: any window, input or device event may change the screen (not the poll sentinel or user events)
+            // present-on-change: any window, input or device event may change the screen (not the poll sentinel or user events)
             if (sdlEvent->type >= 0x100 && sdlEvent->type < 0x7F00)
             {
                 _changePending = true;
-                _changeWhy |= ChangeReason.SdlEvent;
             }
 
             if (LoopStats.On)
             {
                 LoopStats.NoteInputEvent(sdlEvent->type, sdlEvent->common.timestamp);
-            }
-
-            // Don't pass SDL events to the plugin host before the plugins are initialized
-            // or the garbage collector can get screwed up
-            if (_pluginsInitialized && Plugin.ProcessWndProc(sdlEvent) != 0)
-            {
-                if ((SDL_EventType)sdlEvent->type == SDL_EventType.SDL_EVENT_MOUSE_MOTION)
-                {
-                    if (UO.GameCursor != null)
-                    {
-                        UO.GameCursor.AllowDrawSDLCursor = false;
-                    }
-                }
-
-                return true;
             }
 
             switch ((SDL_EventType)sdlEvent->type)
@@ -1278,6 +1466,15 @@ namespace ClassicUO
 
                     break;
 
+                // FNA applies a resize only while the window has focus (and never for PIXEL_SIZE_CHANGED): a resize while
+                // unfocused (a minimum-size change, the OS, a border change) left the back buffer on the old size, presented
+                // stretched with the mouse unscaled. Update compares the two (SyncBackBufferToWindow).
+                case SDL_EventType.SDL_EVENT_WINDOW_RESIZED:
+                case SDL_EventType.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                    _windowSizeDirty = true;
+
+                    break;
+
                 case SDL_EventType.SDL_EVENT_WINDOW_MOUSE_ENTER:
                     Mouse.MouseInWindow = true;
                     break;
@@ -1286,39 +1483,18 @@ namespace ClassicUO
                     Mouse.MouseInWindow = false;
                     break;
 
-                case SDL_EventType.SDL_EVENT_WINDOW_FOCUS_GAINED:
-                    Plugin.OnFocusGained();
-                    break;
-
-                case SDL_EventType.SDL_EVENT_WINDOW_FOCUS_LOST:
-                    Plugin.OnFocusLost();
-                    break;
-
                 case SDL_EventType.SDL_EVENT_KEY_DOWN:
 
                     Keyboard.OnKeyDown(sdlEvent->key);
 
-                    if (
-                        Plugin.ProcessHotkeys(
-                            (int)sdlEvent->key.key,
-                            (int)sdlEvent->key.mod,
-                            true
-                        )
-                    )
-                    {
-                        _ignoreNextTextInput = false;
+                    _ignoreNextTextInput = false;
 
-                        UIManager.KeyboardFocusControl?.InvokeKeyDown(
-                            (SDL_Keycode)sdlEvent->key.key,
-                            sdlEvent->key.mod
-                        );
+                    UIManager.KeyboardFocusControl?.InvokeKeyDown(
+                        (SDL_Keycode)sdlEvent->key.key,
+                        sdlEvent->key.mod
+                    );
 
-                        Scene.OnKeyDown(sdlEvent->key);
-                    }
-                    else
-                    {
-                        _ignoreNextTextInput = true;
-                    }
+                    Scene.OnKeyDown(sdlEvent->key);
 
                     break;
 
@@ -1330,7 +1506,6 @@ namespace ClassicUO
                         sdlEvent->key.mod
                     );
                     Scene.OnKeyUp(sdlEvent->key);
-                    Plugin.ProcessHotkeys(0, 0, false);
 
                     if ((SDL_Keycode)sdlEvent->key.key == SDL_Keycode.SDLK_PRINTSCREEN)
                     {
@@ -1399,8 +1574,6 @@ namespace ClassicUO
                 case SDL_EventType.SDL_EVENT_MOUSE_WHEEL:
                     Mouse.Update();
                     bool isScrolledUp = sdlEvent->wheel.y > 0;
-
-                    Plugin.ProcessMouse(0, (int)sdlEvent->wheel.y);
 
                     if (!Scene.OnMouseWheel(isScrolledUp))
                     {
@@ -1472,14 +1645,6 @@ namespace ClassicUO
                     }
                     else
                     {
-                        if (
-                            buttonType != MouseButtonType.Left
-                            && buttonType != MouseButtonType.Right
-                        )
-                        {
-                            Plugin.ProcessMouse(sdlEvent->button.button, 0);
-                        }
-
                         if (!Scene.OnMouseDown(buttonType))
                         {
                             UIManager.OnMouseButtonDown(buttonType);
@@ -1581,6 +1746,7 @@ namespace ClassicUO
                         );
 
                         _displayScale = DpiScale;
+                        RefreshGeometry();
                     }
                     break;
                 }
@@ -1595,6 +1761,7 @@ namespace ClassicUO
             if (Diagnostics.On) Diagnostics.Stop();
 #endif
             Scene?.Dispose();
+            Log.Info($"[pack] decodes: {Uo.Pack.PackDecodeCounts.Summary()}");
 
             Volatile.Write(ref NetClient.SendQueuedWake, null); // a captured wake after this is a no-op (Wake checks disposal)
             _waiter?.Dispose();
@@ -1623,7 +1790,6 @@ namespace ClassicUO
 
             Audio?.StopMusic();
             Settings.GlobalSettings.Save();
-            Plugin.OnClosing();
         }
 
         // DevBench: the world render target of the next drawn frame, without UI, as a PNG

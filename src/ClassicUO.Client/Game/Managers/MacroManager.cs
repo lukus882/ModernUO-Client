@@ -370,6 +370,9 @@ namespace ClassicUO.Game.Managers
             return obj;
         }
 
+        /// <summary>A macro is running (event_loop_idle_wait keeps the Update cadence: its delays and waits are not tracked).</summary>
+        public bool IsRunning => _lastMacro != null;
+
         public void SetMacroToExecute(MacroObject macro)
         {
             _lastMacro = macro;
@@ -379,7 +382,7 @@ namespace ClassicUO.Game.Managers
         {
             if (_lastMacro != null)
             {
-                // present_on_change_anim_due: a running macro acts on its own (delays, waits); its next step time is not tracked
+                // visual-due tracking: a running macro acts on its own (delays, waits); its next step time is not tracked
                 ClassicUO.Loop.VisualDue.Now(ClassicUO.Loop.VisualSource.Other);
             }
 

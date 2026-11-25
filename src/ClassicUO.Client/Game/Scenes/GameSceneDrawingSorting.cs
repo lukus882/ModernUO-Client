@@ -34,6 +34,10 @@ namespace ClassicUO.Game.Scenes
 
         private sbyte _maxGroundZ;
         private int _maxZ;
+        // view_margin: the walk's culling rectangle before the sprite margin grew it (_minPixel/_maxPixel are the grown one)
+        private Vector2 _viewMinPixel, _viewMaxPixel;
+        private bool _vmSprites;
+
         private Vector2 _minPixel,
             _maxPixel,
             _lastCamOffset;
@@ -240,14 +244,18 @@ namespace ClassicUO.Game.Scenes
         )
         {
             allowSelection = true;
+            // mobile_fade_in off: a created mobile's first walk puts it at its target alpha at once (MobileFadeIn)
+            bool snap = obj.AlphaSnap;
+            bool step = _alphaChanged || snap;
+            obj.AlphaSnap = false;
 
             if (obj.Z >= _maxZ)
             {
                 bool changed;
 
-                if (_alphaChanged)
+                if (step)
                 {
-                    changed = CalculateAlpha(ref obj.AlphaHue, 0);
+                    changed = CalculateAlpha(ref obj.AlphaHue, 0, snap);
                 }
                 else
                 {
@@ -261,9 +269,9 @@ namespace ClassicUO.Game.Scenes
             }
             else if (_noDrawRoofs && itemData.IsRoof)
             {
-                if (_alphaChanged)
+                if (step)
                 {
-                    if (!CalculateAlpha(ref obj.AlphaHue, 0))
+                    if (!CalculateAlpha(ref obj.AlphaHue, 0, snap))
                     {
                         return false;
                     }
@@ -273,14 +281,14 @@ namespace ClassicUO.Game.Scenes
             }
             else if (itemData.IsTranslucent)
             {
-                if (_alphaChanged)
+                if (step)
                 {
-                    CalculateAlpha(ref obj.AlphaHue, 178);
+                    CalculateAlpha(ref obj.AlphaHue, 178, snap);
                 }
             }
-            else if (_alphaChanged && obj.AlphaHue != 0xFF && !itemData.IsFoliage)
+            else if (step && obj.AlphaHue != 0xFF && !itemData.IsFoliage)
             {
-                CalculateAlpha(ref obj.AlphaHue, 0xFF);
+                CalculateAlpha(ref obj.AlphaHue, 0xFF, snap);
             }
 
             return true;
@@ -303,7 +311,7 @@ namespace ClassicUO.Game.Scenes
         // set by FillGameObjectList while the world settle gate holds: fades complete at once
         private static bool _snapAlphas;
         private static int _alphaStepSize = 25;
-        // present_on_change_anim_due: the last fade step moved an alpha, so the next step (at _alphaTimer) is a visual change
+        // visual-due tracking: the last fade step moved an alpha, so the next step (at _alphaTimer) is a visual change
         private static bool _alphaMoved;
 
         internal static int FadeSteps(long now, ref long next, bool displayPaced)
@@ -315,10 +323,11 @@ namespace ClassicUO.Game.Scenes
             return (int)Math.Min(11, steps);
         }
 
-        private static bool CalculateAlpha(ref byte alphaHue, int maxAlpha)
+        internal static bool CalculateAlpha(ref byte alphaHue, int maxAlpha, bool snap = false)
         {
             if (
-                _snapAlphas
+                snap
+                || _snapAlphas
                 || ProfileManager.CurrentProfile != null
                 && !ProfileManager.CurrentProfile.UseObjectsFading
             )
@@ -516,6 +525,7 @@ namespace ClassicUO.Game.Scenes
 
             if (screenY < _minPixel.Y || screenY > _maxPixel.Y)
             {
+                _walkCullY++;
                 return 1;
             }
 
@@ -538,12 +548,13 @@ namespace ClassicUO.Game.Scenes
                 }
 
                 obj.DrawnFrame = _drawFrame;
+                bool culled = false;
 
                 if (_gpuWorld != null)
                 {
                     GpuOnDrawn(obj);
                 }
-                else
+                else if (!(culled = MarginCulled(obj, mesh.Statics)))
                 {
                     FramePhase bucket = FrameStats.Enter(FramePhase.WalkOverride);
                     mesh.Statics.SetVisible(obj.MeshSpriteIndex, obj.AlphaHue, cot);
@@ -551,12 +562,7 @@ namespace ClassicUO.Game.Scenes
                     FrameStats.Enter(bucket);
                 }
 
-                if (itemData.IsLight)
-                {
-                    AddLightTimed(obj, obj.RealScreenPosition.X + 22, obj.RealScreenPosition.Y + 22);
-                }
-
-                if (allowSelection && !(cot && IsMouseInsideCotCircle()) && obj.AllowedToDraw && CheckMouseSelectionTimed(obj))
+                if (!culled && allowSelection && !(cot && IsMouseInsideCotCircle()) && obj.AllowedToDraw && CheckMouseSelectionTimed(obj))
                 {
                     if (SelectedObject.Object is GameObject prev)
                     {
@@ -606,15 +612,7 @@ namespace ClassicUO.Game.Scenes
 
             // mesh_hue_on_change: the sprite keeps its vertex hue while the frame-wide inputs (epoch) and the object's graphic
             // (partial-hue flag; a season swap changes it in place) and hue are those it was computed from
-            if (MeshHueEpoch.Apply(layer, obj.MeshSpriteIndex, _meshHueOnChange, _meshHueEpoch.Epoch, obj.Graphic, objHue, ref source))
-            {
-#if CUO_DEVTOOLS
-                if (_meshHueCheck)
-                {
-                    CheckMeshHue(obj, layer, objHue);
-                }
-#endif
-            }
+            MeshHueEpoch.Apply(layer, obj.MeshSpriteIndex, _meshHueEpoch.Epoch, obj.Graphic, objHue, ref source);
         }
 
         private readonly struct SceneMeshHue : IMeshHueSource
@@ -690,7 +688,7 @@ namespace ClassicUO.Game.Scenes
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool CheckMouseSelectionTimed(GameObject obj)
         {
-            // pick_skip_off_world: the mouse is not over the world this frame (PickSkip)
+            // the mouse is not over the world this frame (PickSkip)
             if (PickSkip.Off)
             {
                 return false;
@@ -717,18 +715,12 @@ namespace ClassicUO.Game.Scenes
             return hit;
         }
 
-        private void AddLightTimed(GameObject obj, int x, int y)
-        {
-            FrameStats.Inc(FrameCounter.Lights);
-            FramePhase bucket = FrameStats.Enter(FramePhase.WalkLight);
-            AddLight(obj, obj, x, y);
-            FrameStats.Enter(bucket);
-        }
-
         // The walk's counters, added to FrameStats once per frame (FlushWalkCounters at the end of FillGameObjectList)
         // instead of a FrameStats.Inc per object: objects walked (this scene's) and pick tests (static: TrySelectObject is)
         private int _walkObjects;
         private static int _walkPickTests;
+        // walked objects culled by their anchor's y (FrameStats cull_y; zband)
+        private int _walkCullY;
 
         private void FlushWalkCounters()
         {
@@ -736,10 +728,15 @@ namespace ClassicUO.Game.Scenes
             {
                 FrameStats.Add(FrameCounter.Objects, _walkObjects);
                 FrameStats.Add(FrameCounter.PickTests, _walkPickTests);
+                FrameStats.Add(FrameCounter.CullY, _walkCullY);
             }
 
             _walkObjects = 0;
+            _walkCullY = 0;
             _walkPickTests = 0;
+            FlushMarginCull();
+            FlushMarginWalk();
+            FlushMarginBody();
 #if CUO_DEVTOOLS
             WalkMaxZ.FrameEnd(_drawFrame);
 #endif
@@ -823,6 +820,11 @@ namespace ClassicUO.Game.Scenes
             if (obj.AlphaHue == 0)
             {
                 return;
+            }
+
+            if (_vmCount)
+            {
+                CountMarginListed(obj);
             }
 
             if (
@@ -934,6 +936,13 @@ namespace ClassicUO.Game.Scenes
                     break;
                 }
 
+                // view_margin_walk: a margin object whose box misses the view is left out (whole-tile walks only: the Gpu item
+                // cache's single walks serve what it extracted)
+                if (!single && MarginWalkSkips(obj))
+                {
+                    continue;
+                }
+
                 int screenY = obj.RealScreenPosition.Y;
                 int maxObjectZ = obj.PriorityZ;
 
@@ -948,10 +957,14 @@ namespace ClassicUO.Game.Scenes
                         {
                             int adjustedY = screenY + (meshLand.Z << 2) - (meshLand.MinZ << 2);
                             if (adjustedY < _minPixel.Y || screenY > _maxPixel.Y)
+                            {
+                                _walkCullY++;
                                 continue;
+                            }
                         }
                         else if (screenY < _minPixel.Y || screenY > _maxPixel.Y)
                         {
+                            _walkCullY++;
                             continue;
                         }
 
@@ -981,6 +994,10 @@ namespace ClassicUO.Game.Scenes
                             {
                                 GpuOnDrawn(obj);
                             }
+                            else if (MarginCulled(obj, mesh.Land))
+                            {
+                                continue;
+                            }
                             else
                             {
                                 FramePhase bucket = detail ? DetailEnter(FramePhase.WalkOverride) : default;
@@ -999,7 +1016,10 @@ namespace ClassicUO.Game.Scenes
                     }
 
                     if (screenY < _minPixel.Y || screenY > _maxPixel.Y)
+                    {
+                        _walkCullY++;
                         continue;
+                    }
 
                     // Static or Multi — meshed objects are never foliage/trees/internal/animated
                     ref StaticTiles meshItemData = ref (obj is Static meshStatic
@@ -1074,12 +1094,13 @@ namespace ClassicUO.Game.Scenes
                     }
 
                     obj.DrawnFrame = _drawFrame;
+                    bool meshCulled = false;
 
                     if (_gpuWorld != null)
                     {
                         GpuOnDrawn(obj);
                     }
-                    else
+                    else if (!(meshCulled = MarginCulled(obj, mesh.Statics)))
                     {
                         FramePhase bucket = detail ? DetailEnter(FramePhase.WalkOverride) : default;
                         mesh.Statics.SetVisible(obj.MeshSpriteIndex, obj.AlphaHue, meshCot);
@@ -1091,9 +1112,9 @@ namespace ClassicUO.Game.Scenes
                         }
                     }
 
-                    if (meshItemData.IsLight)
+                    if (meshCulled)
                     {
-                        AddLightTimed(obj, obj.RealScreenPosition.X + 22, obj.RealScreenPosition.Y + 22);
+                        continue;
                     }
 
                     TrySelectObject(obj, meshAllowSelection && !(meshCot && IsMouseInsideCotCircle()));
@@ -1110,6 +1131,7 @@ namespace ClassicUO.Game.Scenes
 
                         if (screenY > _maxPixel.Y)
                         {
+                            _walkCullY++;
                             continue;
                         }
 
@@ -1121,6 +1143,7 @@ namespace ClassicUO.Game.Scenes
 
                         if (screenY < _minPixel.Y)
                         {
+                            _walkCullY++;
                             continue;
                         }
 
@@ -1139,7 +1162,7 @@ namespace ClassicUO.Game.Scenes
                                 continue;
                             }
 
-                            // present_on_change_anim_due: an animated static in the walk keeps the static animation clock due
+                            // visual-due tracking: an animated static in the walk keeps the static animation clock due
                             _animatedArtInView |= itemData.IsAnimated;
 
                             if (!IsFoliageVisibleAtSeason(ref itemData, _world.Season))
@@ -1249,9 +1272,24 @@ namespace ClassicUO.Game.Scenes
                             {
                                 continue;
                             }
-
-                            if (screenY < _minPixel.Y || screenY > _maxPixel.Y)
+#if CUO_DEVTOOLS
+                            if (MobileFadeIn.Check)
                             {
+                                MobileFadeCheck.Drawn(mobile, mobile.Z >= _maxZ ? (byte)0 : (byte)0xFF);
+                            }
+#endif
+
+                            bool mobileOutside = screenY < _minPixel.Y || screenY > _maxPixel.Y;
+
+                            // view_margin_body: the mobile's own reach decides (or is counted, switch off)
+                            if (_vmBodyTest)
+                            {
+                                mobileOutside = MarginBodySkips(mobile, screenX, screenY, mobileOutside);
+                            }
+
+                            if (mobileOutside)
+                            {
+                                _walkCullY++;
                                 continue;
                             }
 
@@ -1339,6 +1377,7 @@ namespace ClassicUO.Game.Scenes
 
                             if (screenY < _minPixel.Y || screenY > _maxPixel.Y)
                             {
+                                _walkCullY++;
                                 continue;
                             }
 
@@ -1380,6 +1419,7 @@ namespace ClassicUO.Game.Scenes
 
                         if (screenY < _minPixel.Y || screenY > _maxPixel.Y)
                         {
+                            _walkCullY++;
                             continue;
                         }
 
@@ -1399,6 +1439,18 @@ namespace ClassicUO.Game.Scenes
 
             return false;
         }
+
+#if CUO_DEVTOOLS
+        /// <summary>CUO_LOOK_PREFETCH_CHECK: the object's anchor is inside the last prepared frame's culling rectangle (the
+        /// draw walk's own test: the viewport plus a tile).</summary>
+        internal bool IsOnScreen(GameObject obj)
+        {
+            int screenX = ((obj.X - obj.Y) * 22) - _offset.X - 22;
+            int screenY = ((obj.X + obj.Y) * 22 - (obj.Z << 2)) - _offset.Y - 22;
+
+            return screenX >= _minPixel.X && screenX <= _maxPixel.X && screenY >= _minPixel.Y && screenY <= _maxPixel.Y;
+        }
+#endif
 
         private void GetViewPort()
         {
@@ -1452,6 +1504,29 @@ namespace ClassicUO.Game.Scenes
             }
 
             int size = (int)(Math.Max(winGameWidth / 44f + 1, winGameHeight / 44f + 1) * zoom);
+            // view_margin (sprite margin): the walk reaches the objects whose art reaches the view from beside it
+            _vmSprites = ViewMargin.Enabled;
+            int artSide = 0, artUp = 0;
+
+            if (_vmSprites)
+            {
+                ViewMargin.ArtReach(Client.Game.UO.FileManager.Arts, out artSide, out artUp);
+
+                // view_margin_body: mobiles are kept out to the caps on their reach (the dynamic tiles, ViewMargin.BodyRect)
+                if (ViewMargin.BodyEnabled)
+                {
+                    artSide = Math.Max(artSide, BodyReach.CapSide);
+                    artUp = Math.Max(artUp, BodyReach.CapUp);
+                }
+
+                size += Math.Max(artSide, artUp) / 22 + 2;
+
+                if (ViewMargin.OverhangGrew)
+                {
+                    ViewMargin.OverhangGrew = false;
+                    UpdateDrawPosition = true;
+                }
+            }
 
             if (Camera.Offset.X != 0 || Camera.Offset.Y != 0)
             {
@@ -1502,14 +1577,44 @@ namespace ClassicUO.Game.Scenes
             _minPixel.Y = minPixelsY;
             _maxPixel.X = maxPixelsX;
             _maxPixel.Y = maxPixelsY;
+            _viewMinPixel = _minPixel;
+            _viewMaxPixel = _maxPixel;
+            BeginMarginCull();
+
+            if (_vmSprites)
+            {
+                // every anchor test of the walk and the Gpu prepare uses the grown rectangle; the walk's tile masks are cut
+                // back per chunk to what that chunk's sprites can reach (WalkChunkMask)
+                _minPixel.X -= artSide;
+                _maxPixel.X += artSide;
+                _maxPixel.Y += artUp;
+            }
 
             _offset.X = winDrawOffsetX;
             _offset.Y = winDrawOffsetY;
+            Camera.SetWorldOffset(_offset.X, _offset.Y);
+            BeginMarginWalk();
+            BeginMarginBody();
 
             _last_scaled_offset.X = winGameScaledOffsetX;
             _last_scaled_offset.Y = winGameScaledOffsetY;
 
             UpdateMaxDrawZ();
+        }
+
+        // view_margin (sprite margin): the chunk's walked tiles, cut to the ones from which its sprites can reach the view
+        private ulong WalkChunkMask(Chunk chunk, int chunkX, int chunkY, ulong inWalk)
+        {
+            if (!_vmSprites || inWalk == 0)
+            {
+                return inWalk;
+            }
+
+            ViewMargin.ChunkRect(_viewMinPixel.X, _viewMinPixel.Y, _viewMaxPixel.X, _viewMaxPixel.Y, chunk.StaticOverLeft, chunk.StaticOverRight,
+                chunk.StaticOverUp, out float minX, out float minY, out float maxX, out float maxY);
+            FillDiamond.Bounds b = FillDiamond.Compute(_offset.X, _offset.Y, new Vector2(minX, minY), new Vector2(maxX, maxY), false, default, 0);
+
+            return MarginBodyTiles(chunk, chunkX, chunkY, inWalk, FillDiamond.ChunkMask(chunkX, chunkY, in b));
         }
 
         private struct TreeUnion

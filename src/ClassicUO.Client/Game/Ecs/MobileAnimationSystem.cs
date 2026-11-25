@@ -161,9 +161,16 @@ namespace ClassicUO.Game
         // W5: Select, or the last frame's result when the sampled inputs are the same (MobileFrameCache)
         private static void SelectCached(World world, Mobile m, ushort graphic, ref AnimationState s, ref EquipmentSlots eq)
         {
-            MobileFrameCache cache = m.FrameCache ??= new MobileFrameCache();
+            MobileFrameCache cache = m.FrameCache ??= MobileFrameCache.Rent();
+#if CUO_DEVTOOLS
+            cache.CheckOwner(m.Serial);
+#endif
             MobileFrameCache.SelectKey key = default;
             bool cacheable = (s.Flags & AnimStateFlags.HasSteps) == 0;
+            // wet_surface_depth: part of the key, so the recorded strips' depths follow a flip of the rule
+            cache.Submerged = Scenes.WetSurfaceDepth.KeySubmerged(m, cache);
+            // mobile_wall_order: likewise for the strips capped by a wall ahead
+            cache.Wall = Scenes.MobileWallOrder.Resolve(m, cache, (s.Flags & AnimStateFlags.Shadow) != 0);
 
             if (cacheable)
             {
@@ -179,6 +186,8 @@ namespace ClassicUO.Game
                 key.X = m.X;
                 key.Y = m.Y;
                 key.Z = m.Z;
+                key.Submerged = cache.Submerged;
+                key.WallVersion = cache.Wall.Version;
                 key.Season = (byte)world.Season;
                 key.Tile = m.TileChunk;
                 key.TileVersion = m.TileChunk?.ContentVersion ?? 0;
@@ -186,6 +195,7 @@ namespace ClassicUO.Game
                 if (cache.SelectValid && key.Equals(cache.Key))
                 {
                     MobileFrameCache.SelectHits++;
+                    FrameStats.Inc(FrameCounter.MobSelectHits);
 
 #if CUO_DEVTOOLS
                     if (CacheCheck)
@@ -201,6 +211,7 @@ namespace ClassicUO.Game
             }
 
             MobileFrameCache.SelectMisses++;
+            FrameStats.Inc(FrameCounter.MobSelectMisses);
             uint rolls = AnimationGroupRules.RandomRolls;
             Select(m, ref s, ref eq);
 
@@ -211,7 +222,7 @@ namespace ClassicUO.Game
         }
 
 #if CUO_DEVTOOLS
-        // CLEANUP(release): CUO_MOBILE_CACHE_CHECK=1: every reused selection and emission is compared with a fresh one (MobileFrameCache)
+        // CUO_MOBILE_CACHE_CHECK=1: every reused selection and emission is compared with a fresh one (MobileFrameCache)
         public static readonly bool CacheCheck = Environment.GetEnvironmentVariable("CUO_MOBILE_CACHE_CHECK") == "1";
         public static long CheckSelects, CheckSelectDiffs;
         private static int _checkLogged;

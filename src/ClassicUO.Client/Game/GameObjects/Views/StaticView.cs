@@ -30,6 +30,11 @@ namespace ClassicUO.Game.GameObjects
             return r;
         }
 
+        /// <summary>The graphic Draw draws for <paramref name="graphic"/>: a tree's stump with the profile's TreeToStumps
+        /// (light_occlusion's masks use it too).</summary>
+        internal static ushort DrawnGraphic(ushort graphic, bool isTree) =>
+            isTree && ProfileManager.CurrentProfile.TreeToStumps ? Constants.TREE_REPLACE_GRAPHIC : graphic;
+
         public override bool Draw(UltimaBatcher2D batcher, int posX, int posY, float depth)
         {
             if (Map.MapObjectRecycler.Check && InRecycler)
@@ -71,10 +76,7 @@ namespace ClassicUO.Game.GameObjects
             bool cot = !isTree && !ItemData.IsFoliage && TransparentTest(World.Player.Z + 5);
             Vector3 hueVec = ShaderHueTranslator.GetHueVector(hue, partial, AlphaHue / 255f, circletrans: cot);
 
-            if (isTree && ProfileManager.CurrentProfile.TreeToStumps)
-            {
-                graphic = Constants.TREE_REPLACE_GRAPHIC;
-            }
+            graphic = DrawnGraphic(graphic, isTree);
 
             DrawStaticAnimated(
                 batcher,
@@ -88,11 +90,6 @@ namespace ClassicUO.Game.GameObjects
                 depth,
                 ProfileManager.CurrentProfile.AnimatedWaterEffect && ItemData.IsWet
             );
-
-            if (ItemData.IsLight && !InChunkMesh)
-            {
-                Client.Game.GetScene<GameScene>().AddLight(this, this, posX + 22, posY + 22);
-            }
 
             return true;
         }
@@ -110,19 +107,8 @@ namespace ClassicUO.Game.GameObjects
             {
                 Point anchor = RealScreenPosition;
                 Point mouse = SelectedObject.TranslatedMousePositionByViewport;
-                bool reject = PickBox.Rejects(mouse.X - anchor.X, mouse.Y - anchor.Y);
 
-#if CUO_DEVTOOLS
-                if (PickBox.Checking)
-                {
-                    bool hit = FullPick();
-                    PickBox.Judge(PickBox.Kind.Static, this, Graphic, reject, hit);
-
-                    return hit && !(reject && PickBox.RejectOn);
-                }
-#endif
-
-                if (reject)
+                if (PickBox.Rejects(mouse.X - anchor.X, mouse.Y - anchor.Y))
                 {
                     return false;
                 }
@@ -131,7 +117,7 @@ namespace ClassicUO.Game.GameObjects
             return FullPick();
         }
 
-        // the pick test before pick_early_reject
+        // the pick test after the early reject
         private bool FullPick()
         {
             if (

@@ -7,6 +7,7 @@ using ClassicUO.Game.GameObjects;
 using ClassicUO.Renderer;
 using ClassicUO.Utility;
 using Microsoft.Xna.Framework;
+using Uo.Buffers;
 
 namespace ClassicUO.Game.UI
 {
@@ -42,7 +43,7 @@ namespace ClassicUO.Game.UI
 
             if (_lastHoverTime > Time.Ticks)
             {
-                // present_on_change_anim_due: the tooltip appears after the hover delay with no further input
+                // visual-due tracking: the tooltip appears after the hover delay with no further input
                 ClassicUO.Loop.VisualDue.At(_lastHoverTime, ClassicUO.Loop.VisualSource.Tooltip);
 
                 return false;

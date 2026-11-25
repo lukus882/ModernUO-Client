@@ -7,9 +7,12 @@ namespace ClassicUO.Loop
     /// <summary>How the main loop spends the time between frames.</summary>
     internal enum LoopMode
     {
-        /// <summary>The original loop: skip the draw and Thread.Sleep(1) (or 12 ms) until the frame interval has passed.</summary>
+        /// <summary>
+        /// The original loop, the fallback where the event loop cannot run (no waiter for this OS or its switch is off, no
+        /// working waiter, late-wake backoff): skip the draw and Thread.Sleep(1) (or 12 ms) until the frame interval has passed.
+        /// </summary>
         Legacy,
-        /// <summary>event_loop: one wait for the socket, window messages, a wake and the next deadline.</summary>
+        /// <summary>event loop: one wait for the socket, window messages, a wake and the next deadline.</summary>
         Event
     }
 
@@ -20,12 +23,12 @@ namespace ClassicUO.Loop
         public const double DrawSlackMs = 0.5;
 
         /// <summary>
-        /// The loop mode for this iteration. The event loop needs the switch, Windows (its wait is
-        /// MsgWaitForMultipleObjectsEx), a working waiter, and no late-wake backoff in force; otherwise the legacy loop runs.
+        /// The loop mode for this iteration. The event loop needs a waiter for this OS (<see cref="LoopWaiterFactory.Choose"/>),
+        /// that waiter working, and no late-wake backoff in force; otherwise the legacy loop runs.
         /// </summary>
-        public static LoopMode Decide(bool switchOn, bool isWindows, bool waiterReady, bool lateWakeSuspended)
+        public static LoopMode Decide(bool hasWaiter, bool waiterReady, bool lateWakeSuspended)
         {
-            if (!switchOn || !isWindows || !waiterReady || lateWakeSuspended)
+            if (!hasWaiter || !waiterReady || lateWakeSuspended)
             {
                 return LoopMode.Legacy;
             }
@@ -86,48 +89,66 @@ namespace ClassicUO.Loop
         }
 
         /// <summary>
-        /// present_on_change: ms until the next present, measured from now, rate-limited from the last present instead of a
-        /// fixed grid. A pending change (a net, input or wake, a due timer, motion or effects) presents one display interval
-        /// after the last present, or at once if that much time has passed; with no change the screen is redrawn after
-        /// <paramref name="idleRedrawMs"/> (never sooner than the interval) for the discrete animations the loop does not track.
-        /// <paramref name="msSinceLastPresent"/> is infinity before the first present.
-        /// </summary>
-        public static double MsUntilPresent(bool changePending, double msSinceLastPresent, double intervalMs, double idleRedrawMs)
-        {
-            double target = changePending ? intervalMs : Math.Max(intervalMs, idleRedrawMs);
-
-            return Math.Max(0, target - msSinceLastPresent);
-        }
-
-        /// <summary>
-        /// present_on_change_anim_due: as <see cref="MsUntilPresent(bool, double, double, double)"/>, but with no change pending
-        /// the next present is when the next visual change is due (<paramref name="msUntilVisualDue"/>, from now: an animation
+        /// Present on change (evloop-2/4): ms until the next present, measured from now, rate-limited from the last present
+        /// instead of a fixed grid. A pending change (a net, input or wake, a due timer, motion, a continuous visual source)
+        /// presents one display interval after the last present, or at once if that much time has passed. With no change the
+        /// next present is when the next visual change is due (<paramref name="msUntilVisualDue"/>, from now: an animation
         /// frame, an idle animation, a text expiry; infinity when nothing is scheduled), never sooner than one interval after
-        /// the last present. The fixed idle redraw period is not used. A safety net presents at least every
-        /// <see cref="AnimDueSafetyNetMs"/> when nothing is due, so a change no source reports stays on screen at most that long.
+        /// the last present. A safety net presents at least every <see cref="AnimDueSafetyNetMs"/> when nothing is due, so a
+        /// change no source reports stays on screen at most that long. <paramref name="msSinceLastPresent"/> is infinity before
+        /// the first present.
         /// </summary>
-        public static double MsUntilPresentAnimDue(bool changePending, double msSinceLastPresent, double intervalMs, double msUntilVisualDue)
+        public static double MsUntilPresent(bool changePending, double msSinceLastPresent, double intervalMs, double msUntilVisualDue)
         {
             double limit = Math.Max(0, intervalMs - msSinceLastPresent);
 
             return changePending ? limit : Math.Max(limit, Math.Min(msUntilVisualDue, AnimDueSafetyNetMs - msSinceLastPresent));
         }
 
-        /// <summary>present_on_change_anim_due: the longest time between two presents (owner default ~1 s).</summary>
+        /// <summary>
+        /// Present on change: the time the next present's rate limit runs from, set at each draw start. A draw less than half
+        /// an interval past its deadline (the previous anchor plus one interval) keeps the deadline as the anchor, so the wake's
+        /// lateness and the Update that runs before the draw decision are not added to every interval: anchored on the draw
+        /// start, a continuous scene (walking) presented at 1000 / (interval + lateness + Update) frames/s, below the display
+        /// rate, and with vsync off the refreshes it missed showed the same frame twice. A later draw (after an idle screen or
+        /// a stall) starts a new phase at <paramref name="now"/>, so no two presents are less than half an interval apart.
+        /// Ticks of any unit; <paramref name="anchor"/> 0 = no present yet, <paramref name="period"/> 0 = no display rate.
+        /// </summary>
+        public static long PresentAnchor(long anchor, long now, long period)
+        {
+            if (anchor == 0 || period <= 0)
+            {
+                return now;
+            }
+
+            long deadline = anchor + period;
+
+            return now - deadline < period / 2 ? deadline : now;
+        }
+
+        /// <summary>motion_above_display_rate: how many presents per display interval while something moves.</summary>
+        public const int MotionRateMultiple = 3;
+
+        /// <summary>
+        /// Present on change: the rate limit's period (ticks). motion_above_display_rate (<paramref name="on"/>) divides the
+        /// display period by <see cref="MotionRateMultiple"/> while something moves (<paramref name="motion"/>) and the present
+        /// does not wait for the vblank (<paramref name="nonBlocking"/>: vsync off or mailbox); otherwise the display period.
+        /// </summary>
+        public static long PresentPeriod(long displayPeriod, bool on, bool nonBlocking, bool motion)
+            => on && nonBlocking && motion && displayPeriod > 0 ? Math.Max(1, displayPeriod / MotionRateMultiple) : displayPeriod;
+
+        /// <summary>Present on change: the longest time between two presents (owner default ~1 s).</summary>
         public const double AnimDueSafetyNetMs = 1000;
 
         /// <summary>
-        /// present_on_change, both idle policies: <see cref="MsUntilPresentAnimDue"/> when <paramref name="animDue"/> is on,
-        /// else the fixed idle redraw period.
+        /// Whether this Update collects the next visual change (<see cref="VisualDue.Tracking"/>): only where present on change
+        /// reads it, the event loop with the display-rate cap (fps 0, vsync off, window active). The cap state is the previous
+        /// Update's (it is decided after the walks that report); a mode change catches up one Update later.
         /// </summary>
-        public static double MsUntilPresent(bool changePending, double msSinceLastPresent, double intervalMs, double idleRedrawMs,
-            bool animDue, double msUntilVisualDue)
-            => animDue
-                ? MsUntilPresentAnimDue(changePending, msSinceLastPresent, intervalMs, msUntilVisualDue)
-                : MsUntilPresent(changePending, msSinceLastPresent, intervalMs, idleRedrawMs);
+        public static bool TracksVisualDue(LoopMode mode, bool displayCapActive) => mode == LoopMode.Event && displayCapActive;
 
         /// <summary>
-        /// present_on_change_anim_due: whether the visual change the previous Update scheduled has come due by this Update's game
+        /// Present on change: whether the visual change the previous Update scheduled has come due by this Update's game
         /// time (sources advance once <c>Time.Ticks</c> is past their due tick, as <see cref="MsUntilTick"/> counts).
         /// <see cref="long.MaxValue"/> = nothing was scheduled.
         /// </summary>
@@ -166,14 +187,9 @@ namespace ClassicUO.Loop
             return true;
         }
 
-        /// <summary>present_on_change: whether this iteration draws (within <see cref="DrawSlackMs"/> of the deadline).</summary>
-        public static bool PresentDue(bool changePending, double msSinceLastPresent, double intervalMs, double idleRedrawMs)
-            => MsUntilPresent(changePending, msSinceLastPresent, intervalMs, idleRedrawMs) <= DrawSlackMs;
-
-        /// <summary>present_on_change, both idle policies (<paramref name="animDue"/>: present_on_change_anim_due).</summary>
-        public static bool PresentDue(bool changePending, double msSinceLastPresent, double intervalMs, double idleRedrawMs,
-            bool animDue, double msUntilVisualDue)
-            => MsUntilPresent(changePending, msSinceLastPresent, intervalMs, idleRedrawMs, animDue, msUntilVisualDue) <= DrawSlackMs;
+        /// <summary>Present on change: whether this iteration draws (within <see cref="DrawSlackMs"/> of the deadline).</summary>
+        public static bool PresentDue(bool changePending, double msSinceLastPresent, double intervalMs, double msUntilVisualDue)
+            => MsUntilPresent(changePending, msSinceLastPresent, intervalMs, msUntilVisualDue) <= DrawSlackMs;
 
         /// <summary>
         /// The wait for this iteration, in ms: the earliest of the next draw, the next timer (both from now) and the cap (the
@@ -185,6 +201,27 @@ namespace ClassicUO.Loop
 
             // a wait shorter than the slack would cost more in wake-up error than it saves
             return wait <= DrawSlackMs ? 0 : wait;
+        }
+
+        /// <summary>
+        /// event_loop_idle_wait: the longest wait. Off, or while something polls every Update (<paramref name="busy"/>), the
+        /// event_loop_max_wait_ms cadence; on and idle, event_loop_idle_max_wait_ms (never shorter than the cadence).
+        /// </summary>
+        public static double MaxWaitMs(bool idleWait, bool busy, int maxWaitMs, int idleMaxWaitMs)
+            => Math.Max(1, idleWait && !busy ? Math.Max(maxWaitMs, idleMaxWaitMs) : maxWaitMs);
+
+        /// <summary>
+        /// event_loop_idle_wait: ms from now until the earliest <see cref="LoopDue"/> deadline (infinity: none). A deadline
+        /// that had already passed at the Update start was not served by that Update (its work waits on something else), so
+        /// it is <paramref name="stale"/>: waking for it would spin, so the caller keeps the event_loop_max_wait_ms cadence
+        /// instead, as before the switch.
+        /// </summary>
+        public static double MsUntilLoopDue(long dueTick, uint ticksAtUpdate, double msSinceUpdate, out bool stale)
+        {
+            bool has = dueTick != long.MaxValue;
+            stale = has && dueTick + 1 <= ticksAtUpdate;
+
+            return MsUntilTick(has && !stale, dueTick, ticksAtUpdate, msSinceUpdate);
         }
 
         /// <summary>
@@ -202,7 +239,7 @@ namespace ClassicUO.Loop
         }
 
         /// <summary>
-        /// present_on_change: the ping's game-time deadline is a timer of its own. Without it the Update that crosses the
+        /// present-on-change: the ping's game-time deadline is a timer of its own. Without it the Update that crosses the
         /// deadline is the one after the longest wait, i.e. the one that draws at the next display interval, so the reply
         /// arrived during that Draw and was read after Present (busy Legacy ping 2.6 ms against 0.4 ms with the grid,
         /// bench-000801/000805). Waking at the deadline sends the ping from an Update that does not draw; the reply then ends
@@ -219,7 +256,7 @@ namespace ClassicUO.Loop
         public const double PingHoldMaxMs = 50;
 
         /// <summary>
-        /// present_on_change: whether a due ping is held until right after the next Present instead of sent now. The ping timer
+        /// present-on-change: whether a due ping is held until right after the next Present instead of sent now. The ping timer
         /// and the present grid drift slowly against each other, so a ping sent just before a draw had its reply wait out the
         /// Draw and Present on the single-threaded loop (~40% of pings, in streaks, bench-000843); the spin loop never did,
         /// since it sends from the Update right after a present. Held when this iteration draws or the next present is within

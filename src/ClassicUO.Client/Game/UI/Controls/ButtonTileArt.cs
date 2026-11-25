@@ -16,7 +16,7 @@ namespace ClassicUO.Game.UI.Controls
             _tileY;
         private ushort _graphic;
 
-        public ButtonTileArt(List<string> gparams) : base(gparams)
+        public ButtonTileArt(GumpArgs gparams) : base(gparams)
         {
             X = int.Parse(gparams[1]);
             Y = int.Parse(gparams[2]);
@@ -52,20 +52,7 @@ namespace ClassicUO.Game.UI.Controls
             {
                 var texture = artInfo.Texture;
                 var sourceRectangle = artInfo.UV;
-                renderLists.AddGumpWithAtlas
-                (
-                    (batcher) =>
-                    {
-                        batcher.Draw(
-                            texture,
-                            new Vector2(x + _tileX, y + _tileY),
-                            sourceRectangle,
-                            hueVector,
-                            layerDepth
-                        );
-                        return true;
-                    }
-                );
+                renderLists.AddGumpWithAtlas(GumpCommand.SpriteAt(texture, x + _tileX, y + _tileY, sourceRectangle, hueVector, layerDepth));
 
                 return true;
             }

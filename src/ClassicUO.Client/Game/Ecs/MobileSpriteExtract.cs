@@ -17,6 +17,15 @@ namespace ClassicUO.Game
     /// body, equipment in paint order, strips, trim, mirroring, hue mode, depth key), with no atlas and no batcher.
     /// Screen position and base depth are inputs; the Gpu world renderer and the Legacy sink draw from it.
     /// </summary>
+    /// <summary>The look hold: whether a dynamic sprite instance's page is resident in the Gpu world, and its
+    /// request (queued like a prefetch, not counted as a missing visible page).</summary>
+    internal interface IDynamicPageResidency
+    {
+        bool Resident(in SpriteInstance instance);
+
+        void Request(in SpriteInstance instance);
+    }
+
     internal sealed class MobileSpriteExtract
     {
         private const int RANK_MOBILE = 7;
@@ -116,6 +125,9 @@ namespace ClassicUO.Game
         {
             _atlas = null;
             _geo = Scenes.DepthModel.On;
+            _strip = Scenes.MobileStripOrder.On;
+            _submerged = false;
+            _wall = Scenes.MobileWallOrder.Scan.Empty;
             _offsetX = offsetX;
             _offsetY = offsetY;
             _count = 0;
@@ -224,6 +236,43 @@ namespace ClassicUO.Game
             // equipment, so mount, rider and equipment get the same geometric depth (depth_model)
             _geoAnchorX = drawX;
             _geoAnchorY = drawY;
+            // mobile_wall_order: the centre column of the tile the depth key sorts the mobile on
+            _wallRefX = posX + 22 + _wall.Du * 22;
+            _wallRefY = posY + 22 + _wall.Dv * 22;
+            _spanLo = _spanHi = 0;
+
+            if (_wall.Count != 0)
+            {
+                // mobile_wall_order: the composite's columns first (they were the last draw's FrameInfo, a frame late, which
+                // changed the select key on every animation frame)
+                _measure = true;
+
+                try
+                {
+                    EmitLayers(in s, in rs, in eq, bodyHue, drawX, drawY, depth);
+                }
+                finally
+                {
+                    _measure = false;
+                }
+
+                _spanLo = Math.Min(0, _spanLo);
+                _spanHi = Math.Max(0, _spanHi);
+                _geoAnchorX = drawX;
+                _geoAnchorY = drawY;
+            }
+
+            EmitLayers(in s, in rs, in eq, bodyHue, drawX, drawY, depth);
+
+            // MobileView.Draw's final FrameInfo transform
+            _fiX = Math.Abs(_fiX);
+            _fiY = Math.Abs(_fiY);
+            _fiW += _fiX;
+            _fiH += _fiY;
+        }
+
+        private void EmitLayers(in AnimationState s, in MobileRenderState rs, in EquipmentSlots eq, ushort bodyHue, int drawX, int drawY, float depth)
+        {
             float alpha = rs.Alpha / 255f;
             bool mirror = (s.Flags & AnimStateFlags.Mirror) != 0;
             bool shadow = (s.Flags & AnimStateFlags.Shadow) != 0;
@@ -271,12 +320,6 @@ namespace ClassicUO.Game
                     AddLight(eq.LightItems[i], drawX, drawY);
                 }
             }
-
-            // MobileView.Draw's final FrameInfo transform
-            _fiX = Math.Abs(_fiX);
-            _fiY = Math.Abs(_fiY);
-            _fiW += _fiX;
-            _fiH += _fiY;
         }
 
         private void EmitEquipment(in AnimationState s, in EquipmentSlots eq, int n, int drawX, int drawY, bool mirror, float alpha, float depth, int mountOffset, ushort over, bool charSitting)
@@ -428,7 +471,10 @@ namespace ClassicUO.Game
 
                 if (frameIndex >= atlasFrames.Length || atlasFrames[frameIndex].Texture == null)
                 {
-                    _atlasMiss = true;
+                    if (!_measure)
+                    {
+                        _atlasMiss = true;
+                    }
 
                     return;
                 }
@@ -438,6 +484,18 @@ namespace ClassicUO.Game
             x -= mirror ? w - fe.CenterX : fe.CenterX;
             y -= h + fe.CenterY;
 
+            if (_measure)
+            {
+                // the columns the draw below adds to FrameInfo
+                if (!isShadow)
+                {
+                    _spanLo = Math.Min(_spanLo, x - anchorX);
+                    _spanHi = Math.Max(_spanHi, x - anchorX + w);
+                }
+
+                return;
+            }
+
 #if CUO_DEVTOOLS
             if (Scenes.ClipDump.Active && !isShadow)
             {
@@ -446,7 +504,17 @@ namespace ClassicUO.Game
 
             if (Scenes.ClipOrderCheck.Armed && !isShadow && _objStill && !_selectOnly)
             {
-                Scenes.ClipOrderCheck.Layer(_objX, _objY, _objZ, id, _geoAnchorX, _geoAnchorY, x, y, w, h, fe.CenterY, mountOffset, depth);
+                // the strips' adds as drawn below (mobile_wall_order caps them), so the check's key order is the drawn one
+                Span<(int Y, int H)> cs = stackalloc (int, int)[Scenes.ClipOrderCheck.MaxStrips];
+                Span<float> adds = stackalloc float[Scenes.ClipOrderCheck.MaxStrips];
+                int cn = Math.Min(AnimationRules.Strips(h, fe.CenterY, mountOffset, cs), cs.Length);
+
+                for (int i = 0; i < cn; i++)
+                {
+                    adds[i] = StripAdd(i, x, w, depth);
+                }
+
+                Scenes.ClipOrderCheck.Layer(_objX, _objY, _objZ, id, _geoAnchorX, _geoAnchorY, x, y, w, h, fe.CenterY, mountOffset, depth, adds.Slice(0, cn));
             }
 #endif
 
@@ -468,6 +536,24 @@ namespace ClassicUO.Game
 
             if (isShadow)
             {
+                // mobile_wall_order: the shadow (sheared right by up to half its height) loses to the pieces it overlaps
+                if (_wall.Count != 0 && !_submerged &&
+                    Scenes.MobileWallOrder.ShadowAdd(in _wall, x - _wallRefX, x - _wallRefX + w + h / 2, depth, out float shadowAdd, out int shadowWall))
+                {
+#if CUO_DEVTOOLS
+                    if (Scenes.MobileWallOrder.Check)
+                    {
+                        Scenes.MobileWallOrder.NoteMoved(in _wall, shadowWall, _objX, _objY, _objZ, id, -1, h, x - _wallRefX, x - _wallRefX + w + h / 2, depth, -1f, shadowAdd);
+                    }
+#endif
+                    if (_wall.Active)
+                    {
+                        Write(index, x, y, 0, h, new Vector3(0, ShaderHueTranslator.SHADER_SHADOW, 1f), mirror, depth, 1, shadowAdd);
+
+                        return;
+                    }
+                }
+
                 Write(index, x, y, 0, h, new Vector3(0, ShaderHueTranslator.SHADER_SHADOW, 1f), mirror, depth, 0, 0f);
 
                 return;
@@ -492,13 +578,153 @@ namespace ClassicUO.Game
             {
                 if (strips[i].H > 0)
                 {
-                    Write(index, x, y + strips[i].Y, strips[i].Y, strips[i].H, hueVec, mirror, depth, 1, i * 2);
+                    float add = StripAdd(i, x, w, depth);
+#if CUO_DEVTOOLS
+                    if (Scenes.MobileWallOrder.Check && _wall.Count != 0 && !_submerged)
+                    {
+                        StripColumns(x, w, out int clo, out int chi);
+                        Scenes.MobileWallOrder.CapAdd(i * 2, in _wall, clo, chi, depth, i == 0, out int wall);
+                        float moved = WallRule(i, x, w, depth, i * 2);
+
+                        if (moved != i * 2)
+                        {
+                            Scenes.MobileWallOrder.NoteMoved(in _wall, Math.Max(wall, 0), _objX, _objY, _objZ, id, i, strips[i].H, clo, chi, depth, i * 2, moved);
+                        }
+                    }
+#endif
+                    if (i == 0 && _wall.Count != 0 && !_submerged && OverheadRows(x, w, y + strips[0].Y, strips[0].H, depth, add, id, out int topRows, out float topAdd))
+                    {
+                        // mobile_wall_order: the upper strip's rows under a piece overhead behind it, the rest as before
+                        Write(index, x, y + strips[0].Y, strips[0].Y, topRows, hueVec, mirror, depth, 1, topAdd);
+
+                        if (strips[0].H > topRows)
+                        {
+                            Write(index, x, y + strips[0].Y + topRows, strips[0].Y + topRows, strips[0].H - topRows, hueVec, mirror, depth, 1, add);
+                        }
+
+                        continue;
+                    }
+
+                    if (i != 0 && (_strip || Scenes.MobileStripOrder.Check) && !_submerged)
+                    {
+                        // mobile_strip_order: the rows on the standing tile's diamond under a mobile one diagonal ahead
+                        int near = Scenes.MobileStripOrder.NearRows(y + strips[i].Y, strips[i].H, _geoAnchorY);
+
+                        if (near > 0)
+                        {
+                            float nearAdd = StripAdd(i, x, w, depth, Scenes.MobileStripOrder.NearAdd);
+#if CUO_DEVTOOLS
+                            if (Scenes.MobileStripOrder.Check && !_selectOnly)
+                            {
+                                Scenes.MobileStripOrder.Note(_objX, _objY, _objZ, id, near, strips[i].H - near, add, nearAdd,
+                                    nearAdd != Scenes.MobileStripOrder.NearAdd);
+                            }
+#endif
+                            if (_strip)
+                            {
+                                Write(index, x, y + strips[i].Y, strips[i].Y, near, hueVec, mirror, depth, 1, nearAdd);
+
+                                if (strips[i].H > near)
+                                {
+                                    Write(index, x, y + strips[i].Y + near, strips[i].Y + near, strips[i].H - near, hueVec, mirror, depth, 1, add);
+                                }
+
+                                continue;
+                            }
+                        }
+                    }
+
+                    Write(index, x, y + strips[i].Y, strips[i].Y, strips[i].H, hueVec, mirror, depth, 1, add);
                 }
+            }
+        }
+
+        // the add of strip i (DepthOf kind 1): + 2i, + 0 under a wet surface (wet_surface_depth), and with mobile_wall_order the
+        // strips below the anchor capped just behind a piece ahead that the composite's columns overlap, the upper strip just
+        // behind a piece overhead (and mid-step behind a piece ahead of the tile it leaves) (MobileWallOrder.CapAdd)
+        private float StripAdd(int i, int x, int w, float depth) => StripAdd(i, x, w, depth, i * 2);
+
+        // StripAdd from another starting add (mobile_strip_order's near rows: MobileStripOrder.NearAdd)
+        private float StripAdd(int i, int x, int w, float depth, float add)
+        {
+            if (_submerged)
+            {
+                return 0;
+            }
+
+
+            if (_wall.Active && _wall.Count != 0)
+            {
+                add = WallRule(i, x, w, depth, add);
+            }
+
+            return add;
+        }
+
+        // mobile_wall_order: raised over the stairs under the mobile (round 3), then capped behind the pieces covering it
+        private float WallRule(int i, int x, int w, float depth, float add)
+        {
+            StripColumns(x, w, out int lo, out int hi);
+
+            if (Scenes.MobileWallOrder.FloorAdd(in _wall, lo, hi, depth, out float raise) && raise > add)
+            {
+                add = raise;
+            }
+
+            return Scenes.MobileWallOrder.CapAdd(add, in _wall, lo, hi, depth, i == 0, out _);
+        }
+
+        // mobile_wall_order: the rows of the upper strip (screen rows [top, top + h)) a piece overhead covers, and their add
+        private bool OverheadRows(int x, int w, int top, int h, float depth, float add, ushort id, out int rows, out float topAdd)
+        {
+            rows = 0;
+            StripColumns(x, w, out int lo, out int hi);
+
+            if (!Scenes.MobileWallOrder.OverheadSplit(in _wall, lo, hi, depth, add, out int splitRow, out topAdd, out int wall))
+            {
+                return false;
+            }
+
+            rows = Math.Min(h, _wallRefY + splitRow - top);
+
+            if (rows <= 0)
+            {
+                return false;
+            }
+
+#if CUO_DEVTOOLS
+            if (Scenes.MobileWallOrder.Check)
+            {
+                Scenes.MobileWallOrder.NoteMoved(in _wall, wall, _objX, _objY, _objZ, id, 0, rows, lo, hi, depth, add, topAdd);
+            }
+#endif
+
+            return _wall.Active;
+        }
+
+        // mobile_wall_order: a strip's columns relative to the depth tile's centre: the composite's (_spanLo, _spanHi, so every
+        // layer gets one cap), else the layer's frame [x, x + w)
+        private void StripColumns(int x, int w, out int lo, out int hi)
+        {
+            if (_spanHi > _spanLo)
+            {
+                lo = _geoAnchorX + _spanLo - _wallRefX;
+                hi = _geoAnchorX + _spanHi - _wallRefX;
+            }
+            else
+            {
+                lo = x - _wallRefX;
+                hi = x - _wallRefX + w;
             }
         }
 
         private void AddLight(uint item, int x, int y)
         {
+            if (_measure)
+            {
+                return;
+            }
+
             if (_lightCount >= _lights.Length)
             {
                 Array.Resize(ref _lights, _lights.Length * 2);
@@ -567,10 +793,15 @@ namespace ClassicUO.Game
                 for (int c = before; c < _count; c++)
                 {
                     int i = c - _recordStart;
-                    _record.EnsureCapacity(i + 1);
-                    ref MobileFrameCache.Entry entry = ref _record.Entries[i];
-                    entry.Kind = kind;
-                    entry.Add = add;
+
+                    if (i >= _recKind.Length)
+                    {
+                        Array.Resize(ref _recKind, Math.Max(i + 1, _recKind.Length * 2));
+                        Array.Resize(ref _recAdd, _recKind.Length);
+                    }
+
+                    _recKind[i] = kind;
+                    _recAdd[i] = add;
                 }
             }
         }
@@ -585,6 +816,29 @@ namespace ClassicUO.Game
 
         // clip-2: depth_model (DepthModel.On) at Begin; MobileFrameCache.Geo keys recorded instances on it
         private bool _geo;
+        // mobile_strip_order at Begin (recorded in MobileFrameCache.Strip, so a switch change records again)
+        private bool _strip;
+
+        /// <summary>Tests: mobile_strip_order for the emits after Begin (Begin takes the switch).</summary>
+        internal bool StripOrderForTests
+        {
+            get => _strip;
+            set => _strip = value;
+        }
+
+        // wet_surface_depth (key mode): the mobile is under a wet surface (MobileFrameCache.Submerged, part of the select key),
+        // so every strip takes the upper strip's + 1 and the water ahead hides the feet with the legs
+        private bool _submerged;
+
+        // mobile_wall_order (key mode): the mobile's wall scan (MobileFrameCache.Wall, part of the select key) and the screen
+        // column of its depth tile's centre, which the scan's wall columns are relative to
+        private Scenes.MobileWallOrder.Scan _wall = Scenes.MobileWallOrder.Scan.Empty;
+        private int _wallRefX, _wallRefY;
+        // mobile_wall_order: the composite's columns [_spanLo, _spanHi) relative to its anchor column (every non-shadow
+        // layer of this selection, MobileView's FrameInfo), measured before the strips are written (_measure: Layer only
+        // takes each layer's columns), so all layers get one cap; empty (equal): each layer uses its own frame
+        private int _spanLo, _spanHi;
+        private bool _measure;
 #if CUO_DEVTOOLS
         // CUO_CLIP_ORDER_CHECK: the mobile's tile y and whether it stands still (ClipOrderCheck.Layer)
         private int _objY;
@@ -598,6 +852,15 @@ namespace ClassicUO.Game
 
         private MobileFrameCache _record;
         private int _recordStart;
+
+        // the depth recipe of each instance being recorded, copied into the cache's entries when the recording commits (a
+        // held look keeps the previous entries)
+        private byte[] _recKind = new byte[16];
+        private float[] _recAdd = new float[16];
+
+        /// <summary>The page residency of the Gpu world the instances go to (GpuWorldRenderer sets it before Emit): decides
+        /// whether a new look is complete (the look hold). Null: not checked.</summary>
+        internal IDynamicPageResidency PageResidency;
 
         /// <summary>
         /// W5 (MobileFrameCache): <see cref="Emit(EcsEntity, int, int, float)"/>, or the instances, FrameInfo and
@@ -623,6 +886,9 @@ namespace ClassicUO.Game
         /// </summary>
         public void Emit(EcsEntity e, in EcsRow data, in AnimationState s, in MobileRenderState rs, int posX, int posY, float depth, MobileFrameCache cache)
         {
+            _submerged = cache != null && cache.Submerged;
+            _wall = cache != null ? cache.Wall : Scenes.MobileWallOrder.Scan.Empty;
+
             if (cache == null || (s.Flags & AnimStateFlags.Visible) == 0 || !_hasAnims)
             {
                 if (cache != null)
@@ -639,7 +905,7 @@ namespace ClassicUO.Game
             int baseX = posX + rs.OffsetX, baseY = posY + rs.OffsetY;
 
             if (cache.EmitValid && cache.EmitSelectGen == cache.SelectGen && cache.Alpha == rs.Alpha && cache.OverrideHue == rs.OverrideHue &&
-                cache.BodyHue == bodyHue && ReferenceEquals(cache.Pack, _pack) && cache.Geo == _geo
+                cache.BodyHue == bodyHue && ReferenceEquals(cache.Pack, _pack) && cache.Geo == _geo && cache.Strip == _strip
 #if CUO_DEVTOOLS
                 && !Scenes.ClipDump.Active // clip-1: the dump reads the layers as Layer draws them
                 && !Scenes.ClipOrderCheck.Armed // clip-2: so does the order check
@@ -660,6 +926,26 @@ namespace ClassicUO.Game
                 {
                     CheckReplay(e, posX, posY, depth, start, lightStart);
                 }
+
+                // CUO_LOOK_PREFETCH_CHECK: a recording made with pages missing draws incomplete until they are resident
+                if (LookPrefetch.Check && cache.EmitIncomplete != 0 && PageResidency != null)
+                {
+                    int missing = MissingAnimEntries(cache);
+
+                    if (missing != 0)
+                    {
+                        LookPrefetch.NoteIncomplete(missing, cache.Count, cache.EmitIncomplete == 1);
+                    }
+                    else
+                    {
+                        cache.EmitIncomplete = 0;
+                    }
+                }
+
+                if (PageResidency != null)
+                {
+                    LookPrefetch.NoteDrawn(cache, cache.EmitIncomplete == 0);
+                }
 #endif
 
                 return;
@@ -667,6 +953,7 @@ namespace ClassicUO.Game
 
             MaterializeView();
             MobileFrameCache.EmitMisses++;
+            FrameStats.Inc(FrameCounter.MobEmitMisses);
             int recStart = _count;
             int recLights = _lightCount;
             _record = cache;
@@ -682,6 +969,60 @@ namespace ClassicUO.Game
             }
 
             int n = _count - recStart;
+
+            if (PageResidency != null)
+            {
+                int missing = MissingAnimPages(_out, recStart, n);
+
+                if (missing != 0)
+                {
+                    bool previous = cache.EmitValid && cache.Count != 0 && ReferenceEquals(cache.Pack, _pack) && cache.Geo == _geo && cache.Strip == _strip;
+
+                    if (previous && HoldLook(cache))
+                    {
+                        // the previous complete look until every page of the new one is resident
+                        _count = recStart;
+                        _lightCount = recLights;
+                        Replay(cache, baseX + _offsetX, baseY + _offsetY, depth, data.Get<Position>().X, baseX, baseY, data.Get<Position>().Z);
+                        LookPrefetch.FrameHeld++;
+#if CUO_DEVTOOLS
+                        LookPrefetch.NoteDrawn(cache, false, held: true);
+#endif
+
+                        return;
+                    }
+
+                    if (!previous && LookPrefetch.Enabled && FirstSightWait(cache))
+                    {
+                        // first sight: nothing until the body and every equipment page are resident (bounded)
+                        _count = recStart;
+                        _lightCount = recLights;
+                        LookPrefetch.FrameFirstSightWait++;
+#if CUO_DEVTOOLS
+                        LookPrefetch.NoteDrawn(cache, false);
+#endif
+
+                        return;
+                    }
+
+                    LookPrefetch.NoteIncomplete(missing, n, previous);
+                    cache.EmitIncomplete = previous ? (byte)1 : (byte)2;
+#if CUO_DEVTOOLS
+                    LookPrefetch.NoteDrawn(cache, false);
+#endif
+                }
+                else
+                {
+                    LookComplete(cache);
+#if CUO_DEVTOOLS
+                    LookPrefetch.NoteDrawn(cache, true);
+#endif
+
+                    cache.HoldSince = 0;
+                    cache.EmitIncomplete = 0;
+                }
+            }
+
             cache.EnsureCapacity(n);
 
             for (int i = 0; i < n; i++)
@@ -689,7 +1030,10 @@ namespace ClassicUO.Game
                 SpriteInstance inst = _out[recStart + i];
                 inst.X -= baseX + _offsetX;
                 inst.Y -= baseY + _offsetY;
-                cache.Entries[i].Instance = inst;
+                ref MobileFrameCache.Entry entry = ref cache.Entries[i];
+                entry.Instance = inst;
+                entry.Kind = _recKind[i];
+                entry.Add = _recAdd[i];
             }
 
             cache.Count = n;
@@ -717,6 +1061,7 @@ namespace ClassicUO.Game
             cache.BodyHue = bodyHue;
             cache.Pack = _pack;
             cache.Geo = _geo;
+            cache.Strip = _strip;
             cache.EmitValid = true;
         }
 
@@ -733,6 +1078,127 @@ namespace ClassicUO.Game
         /// </list>
         /// The instances are then exposed as a view when this is the first thing emitted since Begin, else appended to _out.
         /// </summary>
+        // the instances in [start, start + n) whose animation page is not resident (Gpu draws them as nothing), each page
+        // requested (a held look draws none of them, so the renderer would not request them)
+        private int MissingAnimPages(SpriteInstance[] instances, int start, int n)
+        {
+            IDynamicPageResidency pages = PageResidency;
+            int missing = 0;
+
+            for (int i = start; i < start + n; i++)
+            {
+                ref readonly SpriteInstance inst = ref instances[i];
+
+                if (!pages.Resident(in inst))
+                {
+                    missing++;
+                    pages.Request(in inst);
+                }
+            }
+
+            return missing;
+        }
+
+#if CUO_DEVTOOLS
+        private int MissingAnimEntries(MobileFrameCache cache)
+        {
+            int missing = 0;
+
+            for (int i = 0; i < cache.Count; i++)
+            {
+                if (!PageResidency.Resident(in cache.Entries[i].Instance))
+                {
+                    missing++;
+                }
+            }
+
+            return missing;
+        }
+#endif
+
+        // the look hold: whether the previous look may still be drawn (LookPrefetch.HoldMaxMs from the first held
+        // frame)
+        private static bool HoldLook(MobileFrameCache cache)
+        {
+            if (cache.HoldCapped)
+            {
+                return false;
+            }
+
+            uint now = LookPrefetch.Now;
+
+            if (cache.HoldSince == 0)
+            {
+                cache.HoldSince = now == 0 ? 1u : now;
+            }
+
+            if (now - cache.HoldSince <= LookPrefetch.HoldMaxMs)
+            {
+                LookPrefetch.ScheduleBound(cache.HoldSince, LookPrefetch.HoldMaxMs);
+
+                return true;
+            }
+
+            cache.HoldCapped = true;
+            LookPrefetch.NoteHoldEnd(now - cache.HoldSince, true);
+
+            return false;
+        }
+
+        // asset_prefetch_on_packet: whether a mobile never drawn complete is still drawn as nothing (LookPrefetch.FirstSightMaxMs
+        // from the first frame it would be visible)
+        private static bool FirstSightWait(MobileFrameCache cache)
+        {
+            if (cache.EverComplete || cache.FirstSightCapped)
+            {
+                return false;
+            }
+
+            uint now = LookPrefetch.Now;
+
+            if (cache.FirstSightSince == 0)
+            {
+                cache.FirstSightSince = now == 0 ? 1u : now;
+            }
+
+            if (now - cache.FirstSightSince <= LookPrefetch.FirstSightMaxMs)
+            {
+                LookPrefetch.ScheduleBound(cache.FirstSightSince, LookPrefetch.FirstSightMaxMs);
+
+                return true;
+            }
+
+            cache.FirstSightCapped = true;
+            LookPrefetch.NoteFirstSightEnd(now - cache.FirstSightSince, true);
+
+            return false;
+        }
+
+        // the whole look was loaded at this draw: a hold or first-sight wait in progress ends
+        private static void LookComplete(MobileFrameCache cache)
+        {
+            if (cache.HoldSince != 0)
+            {
+                if (!cache.HoldCapped)
+                {
+                    LookPrefetch.NoteHoldEnd(LookPrefetch.Now - cache.HoldSince, false);
+                }
+
+                cache.HoldSince = 0;
+                cache.HoldCapped = false;
+            }
+
+            if (!cache.EverComplete)
+            {
+                cache.EverComplete = true;
+
+                if (!cache.FirstSightCapped)
+                {
+                    LookPrefetch.NoteFirstSightEnd(cache.FirstSightSince == 0 ? 0 : LookPrefetch.Now - cache.FirstSightSince, false);
+                }
+            }
+        }
+
         internal void Replay(MobileFrameCache cache, int dx, int dy, float depth, int objX, int baseX, int baseY, sbyte z)
         {
             // a pending view aliases cache.Abs when this cache was replayed earlier since Begin: keep it before Abs changes
@@ -841,6 +1307,8 @@ namespace ClassicUO.Game
             in MobileRenderState rs, int posX, int posY, float depth, MobileFrameCache cache)
         {
             BeginSelect(src);
+            _submerged = cache != null && cache.Submerged;
+            _wall = cache != null ? cache.Wall : Scenes.MobileWallOrder.Scan.Empty;
 
             if (cache == null || (s.Flags & AnimStateFlags.Visible) == 0 || !_hasAnims)
             {
@@ -864,38 +1332,11 @@ namespace ClassicUO.Game
             {
                 MobileFrameCache.LegacyHits++;
                 _selCount = 0;
-
-
-                MobileFrameCache.LegacyEntry[] entries = cache.LegacyEntries;
-
-                for (int i = 0; i < cache.LegacyCount; i++)
-                {
-                    // LegacySpriteResolve.Draw of LegacyReplayed's call, from the entry's fields (recorded entries are
-                    // normal or shadow draws, never seated or rotated)
-                    ref readonly MobileFrameCache.LegacyEntry entry = ref entries[i];
-                    var position = new Vector2(baseX + entry.X, baseY + entry.Y);
-                    // anim_atlas_lru: a replay skips GetAnimationFrames, so it marks the page used itself
-                    ClassicUO.Renderer.Animations.AtlasPageClock.Touch(entry.Texture);
+                ReplayLegacy(batcher, cache, baseX, baseY, depth);
 #if CUO_DEVTOOLS
-                    if (ClassicUO.Renderer.Animations.Animations.LruCheck)
-                    {
-                        ClassicUO.Renderer.Animations.Animations.LruCheckUse(entry.Texture, "mobile replay");
-                    }
+                // a Legacy recording is made only with every texture present (record needs !_atlasMiss)
+                LookPrefetch.NoteDrawn(cache, true);
 #endif
-                    float d = DepthOf(depth, entry.Kind, entry.Add);
-
-                    if (entry.Mode == SpriteCaptureMode.Shadow)
-                    {
-                        batcher.DrawShadow(entry.Texture, position, entry.Source, entry.Flip, d);
-                    }
-                    else
-                    {
-                        batcher.Draw(entry.Texture, position, entry.Source, entry.Hue, 0f, Vector2.Zero, 1f,
-                            entry.Flip ? Microsoft.Xna.Framework.Graphics.SpriteEffects.FlipHorizontally : Microsoft.Xna.Framework.Graphics.SpriteEffects.None, d);
-                    }
-                }
-
-                ApplyLegacyEffects(cache, baseX, baseY);
 
 #if CUO_DEVTOOLS
                 if (MobileAnimationSystem.CacheCheck)
@@ -908,10 +1349,55 @@ namespace ClassicUO.Game
             }
 
             MobileFrameCache.LegacyMisses++;
+            FrameStats.Inc(FrameCounter.MobLegacyMisses);
             Select(e, data, posX, posY, depth);
 
-            // a seated mobile's equipment reads the body rows the last seated human body left (MobileView's statics): not replayed
-            bool record = cache.SelectValid && !_atlasMiss && (s.Flags & AnimStateFlags.CharSitting) == 0;
+            if (_atlasMiss)
+            {
+                bool previous = cache.LegacyValid && cache.LegacyCount != 0 && ReferenceEquals(cache.LegacySource, src) &&
+                    cache.LegacyAtlasEpoch == ClassicUO.Renderer.Animations.Animations.AtlasEpoch;
+
+                if (previous && HoldLook(cache))
+                {
+                    // the previous complete look until every direction of the new one is uploaded
+                    // (the select above started their decodes)
+                    _selCount = 0;
+                    ReplayLegacy(batcher, cache, baseX, baseY, depth);
+                    LookPrefetch.FrameHeld++;
+#if CUO_DEVTOOLS
+                    LookPrefetch.NoteDrawn(cache, false, held: true);
+#endif
+
+                    return;
+                }
+
+                if (!previous && LookPrefetch.Enabled && FirstSightWait(cache))
+                {
+                    // first sight: nothing until the body and every equipment direction are uploaded (bounded)
+                    _selCount = 0;
+                    LookPrefetch.FrameFirstSightWait++;
+#if CUO_DEVTOOLS
+                    LookPrefetch.NoteDrawn(cache, false);
+#endif
+
+                    return;
+                }
+
+                LookPrefetch.NoteIncomplete(_selCount == 0 ? 1 : 0, 1, previous);
+            }
+
+#if CUO_DEVTOOLS
+            LookPrefetch.NoteDrawn(cache, !_atlasMiss);
+#endif
+
+            if (!_atlasMiss)
+            {
+                LookComplete(cache);
+            }
+
+            // a seated mobile's equipment reads the body rows the last seated human body left (MobileView's statics): not
+            // replayed. Recorded also when not reusable (a walking mobile), as the look to hold.
+            bool record = !_atlasMiss && (s.Flags & AnimStateFlags.CharSitting) == 0;
 
             if (record)
             {
@@ -982,8 +1468,43 @@ namespace ClassicUO.Game
             cache.LegacyValid = true;
         }
 
+        // the Legacy batcher calls the cache recorded, at draw origin (baseX, baseY) and base depth, with FrameInfo and lights
+        private void ReplayLegacy(UltimaBatcher2D batcher, MobileFrameCache cache, int baseX, int baseY, float depth)
+        {
+            MobileFrameCache.LegacyEntry[] entries = cache.LegacyEntries;
+
+            for (int i = 0; i < cache.LegacyCount; i++)
+            {
+                // LegacySpriteResolve.Draw of LegacyReplayed's call, from the entry's fields (recorded entries are
+                // normal or shadow draws, never seated or rotated)
+                ref readonly MobileFrameCache.LegacyEntry entry = ref entries[i];
+                var position = new Vector2(baseX + entry.X, baseY + entry.Y);
+                // anim_atlas_lru: a replay skips GetAnimationFrames, so it marks the page used itself
+                ClassicUO.Renderer.Animations.AtlasPageClock.Touch(entry.Texture);
 #if CUO_DEVTOOLS
-        // CLEANUP(release): entry i of the cache's Legacy calls at draw origin (baseX, baseY) and base depth: what the select + resolve give
+                if (ClassicUO.Renderer.Animations.Animations.LruCheck)
+                {
+                    ClassicUO.Renderer.Animations.Animations.LruCheckUse(entry.Texture, "mobile replay");
+                }
+#endif
+                float d = DepthOf(depth, entry.Kind, entry.Add);
+
+                if (entry.Mode == SpriteCaptureMode.Shadow)
+                {
+                    batcher.DrawShadow(entry.Texture, position, entry.Source, entry.Flip, d);
+                }
+                else
+                {
+                    batcher.Draw(entry.Texture, position, entry.Source, entry.Hue, 0f, Vector2.Zero, 1f,
+                        entry.Flip ? Microsoft.Xna.Framework.Graphics.SpriteEffects.FlipHorizontally : Microsoft.Xna.Framework.Graphics.SpriteEffects.None, d);
+                }
+            }
+
+            ApplyLegacyEffects(cache, baseX, baseY);
+        }
+
+#if CUO_DEVTOOLS
+        // entry i of the cache's Legacy calls at draw origin (baseX, baseY) and base depth: what the select + resolve give
         // there (integer positions; the depth is DepthOf's expression)
         private static LegacyDraw LegacyReplayed(MobileFrameCache cache, int i, int baseX, int baseY, float depth)
         {
@@ -1020,7 +1541,7 @@ namespace ClassicUO.Game
         }
 
 #if CUO_DEVTOOLS
-        // CLEANUP(release): the checker
+        // the checker
         public static long CheckLegacyReplays, CheckLegacyReplayDiffs;
 
         // CUO_MOBILE_CACHE_CHECK: the replayed Legacy calls, FrameInfo and lights against a fresh select and resolve (not drawn);

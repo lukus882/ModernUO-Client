@@ -33,6 +33,47 @@ namespace ClassicUO.Game.Scenes
 
         public bool IsGpuWorldActive => _gpuWorld != null;
 
+#if CUO_DEVTOOLS
+        // FrameBurst's per-frame line: the settle gate and the Gpu world's missing pages
+        internal string BurstState()
+        {
+            var w = Client.Game.GetGpuWorld()?.World;
+
+            return (w == null
+                ? $"gpu off hold {_settle.Holding}"
+                : $"gpu hold {_settle.Holding} ep {_settle.Episode} pagesMiss {w.Pages.MissingVisible} animMiss {w.AnimPages?.MissingVisible ?? 0} animEvict {w.AnimPages?.Evictions ?? 0}")
+                + BurstLights();
+        }
+
+        // the frame's light list: count and the sources that hold more than one entry (one emitter lit twice)
+        private string BurstLights()
+        {
+            int dup = 0;
+            string first = "";
+
+            for (int i = 0; i < _frameLights.Count; i++)
+            {
+                GameObject src = _frameLights[i].Source;
+
+                for (int j = 0; j < i; j++)
+                {
+                    if (src != null && ReferenceEquals(_frameLights[j].Source, src))
+                    {
+                        if (dup++ == 0)
+                        {
+                            first = $" dup0 0x{src.Graphic:X4}@{src.X},{src.Y},{src.Z} id {_frameLights[i].ID} " +
+                                $"animOff {Client.Game.UO.FileManager.Arts.GetEntry(src.Graphic + 0x4000).AnimOffset}";
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            return $" lights {_frameLights.Count} dupSrc {dup}{first}";
+        }
+#endif
+
         // Holds the last presented world frame across discontinuities (WorldSettleGate). CUO_WORLD_HOLD=0: observe only.
         private readonly WorldSettleGate _settle = CreateSettleGate();
         private RenderTarget2D _settleTarget;
@@ -215,10 +256,6 @@ namespace ClassicUO.Game.Scenes
                 _gpuStatics.Add(st);
                 _gpuStaticsShadowOnly.Add(true);
             }
-            else if (st.ItemData.IsLight)
-            {
-                AddLightTimed(st, st.RealScreenPosition.X + 22, st.RealScreenPosition.Y + 22);
-            }
 
             GpuStaticOverride(st);
         }
@@ -379,6 +416,8 @@ namespace ClassicUO.Game.Scenes
             }
 
             GpuItemCheckLists();
+            // the fill moved the draw offset: the matrix snaps the world origin for it (Camera.SetWorldOffset)
+            matrix = Camera.ViewTransformMatrix;
             stamp = FrameStats.Stamp();
             FinishGpuCollect();
             gpu.SetOffset(_offset.X, _offset.Y);
@@ -486,7 +525,15 @@ namespace ClassicUO.Game.Scenes
             batcher.SetStencil(null);
             batcher.End();
 
-            gpu.Render(target, GetGpuCamera(target), hold);
+            var gpuCam = GetGpuCamera(target);
+#if CUO_DEVTOOLS
+            if (GeometryProbe.Active)
+            {
+                GeometryProbe.OnWorldPass(device, batcher, target, matrix, true, gpuCam.CenterX - _offset.X, gpuCam.CenterY - _offset.Y,
+                    gpuCam.ViewportWidth, gpuCam.ViewportHeight, _offset.X, _offset.Y);
+            }
+#endif
+            gpu.Render(target, gpuCam, hold);
 
             device.SetRenderTarget(null);
             _gpuWorld = null;
@@ -505,16 +552,16 @@ namespace ClassicUO.Game.Scenes
             }
         }
 
-        // The batcher's world matrix maps p = world - _offset to (p - c) / zoom + c - cameraOffset, c = the target's centre.
+        // the camera matrix's centre (Camera.GpuCenter): the Gpu world draws every world pixel where the FNA passes (lights,
+        // Legacy, the world-space sprites) do
         private WorldCamera GetGpuCamera(RenderTarget2D target)
         {
-            float scale = 1f / Camera.Zoom;
-            Vector2 peek = Camera.Offset;
+            var (cx, cy, scale) = Camera.GpuCenter(target.Width, target.Height);
 
             return new WorldCamera
             {
-                CenterX = _offset.X + Camera.Bounds.Width * 0.5 + peek.X / scale,
-                CenterY = _offset.Y + Camera.Bounds.Height * 0.5 + peek.Y / scale,
+                CenterX = cx,
+                CenterY = cy,
                 Zoom = scale,
                 ViewportWidth = target.Width,
                 ViewportHeight = target.Height

@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Diagnostics;
 using ClassicUO.Assets;
 using Microsoft.Xna.Framework.Graphics;
+using Uo.Buffers;
 
 namespace ClassicUO.Renderer.Gumps
 {
@@ -34,28 +35,43 @@ namespace ClassicUO.Renderer.Gumps
         public static int TotalSyncLoads;
         public static long TotalSyncTicks;
 
-        public Gump(GumpsLoader gumpsLoader, GraphicsDevice device)
+        /// <param name="decodeBudget">Switch gump_decode_budget (read at startup): worker decodes are counted in
+        /// <see cref="DecodeBudget.Gumps"/> (32 MiB in flight) and wait for room there. Off: not counted, as before.</param>
+        public Gump(GumpsLoader gumpsLoader, GraphicsDevice device, bool decodeBudget = false)
+            : this(gumpsLoader, device, gumpsLoader.Count, decodeBudget)
         {
-            _gumpsLoader = gumpsLoader;
-            _atlas = new TextureAtlas(device, 4096, 4096, SurfaceFormat.Color);
-            _spriteInfos = new SpriteInfo[gumpsLoader.Count];
-            _picker = new PixelPicker(_spriteInfos.Length);
-            _decoder = new FirstSightDecoder("gump", _spriteInfos.Length, DecodeOnWorker, UploadDecoded);
         }
 
-        public void Reload()
+        /// <summary>Test seam: room for <paramref name="count"/> gumps whatever the loader holds (see <see cref="SetResidentForTests"/>).</summary>
+        internal Gump(GumpsLoader gumpsLoader, GraphicsDevice device, int count, bool decodeBudget = false)
         {
-            _gumpsLoader.LoadOurs();
-            System.Array.Clear(_spriteInfos);
-            _picker.Clear();
+            _gumpsLoader = gumpsLoader;
+            int page = TextureAtlas.PageSize(4096, 2048);
+            _atlas = new TextureAtlas(device, page, page, SurfaceFormat.Color);
+            _spriteInfos = new SpriteInfo[count];
+            _picker = new PixelPicker(_spriteInfos.Length);
+            _decoder = CreateDecoder(_spriteInfos.Length, DecodeOnWorker, UploadDecoded, decodeBudget ? PooledBytesOf : null);
         }
+
+        /// <summary>The gump decoder: counted in <see cref="DecodeBudget.Gumps"/> when <paramref name="bytesOf"/> is given
+        /// (switch gump_decode_budget on), else outside any budget. Tests build it without a device.</summary>
+        internal static FirstSightDecoder CreateDecoder(int count, Func<FirstSightDecoder.Job, bool> decode, Action<FirstSightDecoder.Job> upload,
+            Func<uint, long> bytesOf, DecodeBudget budget = null) =>
+            new FirstSightDecoder("gump", count, decode, upload, bytesOf, bytesOf != null ? budget ?? DecodeBudget.Gumps : null);
+
+        private long PooledBytesOf(uint idx) => DecodeBudget.PooledBytes(_gumpsLoader.PixelCount(idx));
+
+        /// <summary>Whether worker decodes are counted in <see cref="DecodeBudget.Gumps"/> (switch gump_decode_budget).</summary>
+        public bool DecodeBudgetOn => _decoder.CountedIn != null;
 
         /// <summary>Worker decodes requested and not uploaded yet.</summary>
         public int PendingDecodes => _decoder.Pending;
 
+        /// <summary>Decodes finished on a worker and not uploaded yet (CUO_ASSET_WAKE_CHECK).</summary>
+        public int ReadyDecodes => _decoder.ReadyCount;
+
         /// <summary>
-        /// Same answer as <c>GetGump(idx).Texture != null</c>. With a pack it comes from the size table without decoding;
-        /// on the MUL/UOP path it is that lookup (an index entry alone doesn't say whether it decodes).
+        /// Same answer as <c>GetGump(idx).Texture != null</c>, from the pack's size table without decoding.
         /// </summary>
         public bool Exists(uint idx)
         {
@@ -69,7 +85,7 @@ namespace ClassicUO.Renderer.Gumps
                 return true;
             }
 
-            return _gumpsLoader.FromPack ? _gumpsLoader.PixelCount(idx) > 0 : GetGump(idx).Texture != null;
+            return _gumpsLoader.PixelCount(idx) > 0;
         }
 
         /// <summary>Width and height of gump <paramref name="idx"/> without decoding it. False = no such gump.</summary>
@@ -246,6 +262,13 @@ namespace ClassicUO.Renderer.Gumps
         /// <summary>Uploads finished worker decodes until <paramref name="deadline"/> (Stopwatch ticks), at least one. Main thread.</summary>
         public void DrainReady(long deadline)
         {
+#if CUO_DEVTOOLS
+            if (GumpBudgetCheck.Enabled)
+            {
+                GumpBudgetCheck.Observe(_decoder);
+            }
+#endif
+
             if (_decoder.HasReady)
             {
                 long t0 = Stopwatch.GetTimestamp();
@@ -258,7 +281,7 @@ namespace ClassicUO.Renderer.Gumps
         public void CancelPending() => _decoder.Cancel();
 
         // Worker thread: touches only the loader's pack store and size table (immutable after Load, reads thread-safe),
-        // the hue table (immutable) and ArrayPool, plus the job.
+        // the hue table (immutable) and the buffer pools, plus the job.
         private bool DecodeOnWorker(FirstSightDecoder.Job job)
         {
             int count = _gumpsLoader.PixelCount(job.Index);
@@ -268,7 +291,7 @@ namespace ClassicUO.Renderer.Gumps
                 return false;
             }
 
-            job.Pixels = ArrayPool<uint>.Shared.Rent(count);
+            job.Pixels = BufferPool.RentShared<uint>(count);
             var info = _gumpsLoader.GetGump(job.Index, job.Pixels);
 
             if (info.Pixels.IsEmpty)
@@ -299,6 +322,7 @@ namespace ClassicUO.Renderer.Gumps
         private void Upload(uint idx, ref SpriteInfo spriteInfo, ReadOnlySpan<uint> pixels, int width, int height)
         {
             spriteInfo.Texture = _atlas.AddSprite(pixels, width, height, out spriteInfo.UV);
+            _lru?.Uploaded(spriteInfo.Texture, idx, width, height);
             // the whole image is the "trim rect": SetTrimmed gives Set's mask with the SIMD run scan
             _picker.SetTrimmed(idx, width, height, 0, 0, width, height, pixels);
         }
@@ -340,39 +364,26 @@ namespace ClassicUO.Renderer.Gumps
             {
                 long t0 = Stopwatch.GetTimestamp();
 
-                if (_gumpsLoader.FromPack)
+                int count = _gumpsLoader.PixelCount(idx);
+
+                if (count > 0)
                 {
-                    int count = _gumpsLoader.PixelCount(idx);
+                    FrameSyncLoads++;
+                    // the image only lives until the atlas upload: decode into a pooled buffer
+                    var buffer = BufferPool.Rent<uint>(count);
 
-                    if (count > 0)
+                    try
                     {
-                        FrameSyncLoads++;
-                        // the image only lives until the atlas upload: decode into a pooled buffer
-                        var buffer = ArrayPool<uint>.Shared.Rent(count);
+                        var gumpInfo = _gumpsLoader.GetGump(idx, buffer);
 
-                        try
+                        if (!gumpInfo.Pixels.IsEmpty)
                         {
-                            var gumpInfo = _gumpsLoader.GetGump(idx, buffer);
-
-                            if (!gumpInfo.Pixels.IsEmpty)
-                            {
-                                Upload(idx, ref spriteInfo, gumpInfo.Pixels, gumpInfo.Width, gumpInfo.Height);
-                            }
-                        }
-                        finally
-                        {
-                            ArrayPool<uint>.Shared.Return(buffer);
+                            Upload(idx, ref spriteInfo, gumpInfo.Pixels, gumpInfo.Width, gumpInfo.Height);
                         }
                     }
-                }
-                else
-                {
-                    var gumpInfo = _gumpsLoader.GetGump(idx);
-
-                    if (!gumpInfo.Pixels.IsEmpty)
+                    finally
                     {
-                        FrameSyncLoads++;
-                        Upload(idx, ref spriteInfo, gumpInfo.Pixels, gumpInfo.Width, gumpInfo.Height);
+                        BufferPool.Return(buffer);
                     }
                 }
 
@@ -388,6 +399,55 @@ namespace ClassicUO.Renderer.Gumps
             return ref spriteInfo;
         }
 
+        /// <summary>
+        /// Test seam: gump <paramref name="idx"/> as if it were in the atlas already, <paramref name="width"/> x <paramref name="height"/>
+        /// on <paramref name="texture"/> (a texture without a device: tests have none). GetGump then returns it without a decode.
+        /// </summary>
+        internal void SetResidentForTests(uint idx, Texture2D texture, int width, int height)
+        {
+            ref var spriteInfo = ref _spriteInfos[idx];
+            spriteInfo.Texture = texture;
+            spriteInfo.UV = new Microsoft.Xna.Framework.Rectangle(0, 0, width, height);
+        }
+
         public bool PixelCheck(uint idx, int x, int y) => _picker.Get(idx, x, y);
+
+        // ---- atlas_lru: the gump atlas's page LRU ----
+
+        private AtlasPageLru _lru;
+
+        public AtlasPageLru Lru => _lru;
+
+        public long AtlasPageBytes => _atlas.PageBytes;
+
+        /// <summary>atlas_lru on: call before the first sprite loads.</summary>
+        public void EnableLru(Animations.AtlasLruPolicy policy)
+        {
+            _atlas.TrackPages = true;
+            _lru = new AtlasPageLru("gump", _atlas, _atlas.PageBytes, policy, DropPage);
+        }
+
+        /// <summary>Once per frame before anything is drawn (atlas_lru on): frees pages above the budget.</summary>
+        public void TickLru(long nowMs, bool unfocused) => _lru?.Tick(nowMs, unfocused);
+
+        // the entries on a page about to be freed load again on their next lookup
+        private void DropPage(Texture2D page, System.Collections.Generic.List<uint> keys)
+        {
+            if (keys == null)
+            {
+                return;
+            }
+
+            foreach (uint idx in keys)
+            {
+                ref var spriteInfo = ref _spriteInfos[idx];
+
+                if (ReferenceEquals(spriteInfo.Texture, page))
+                {
+                    _lru.Forgot(idx, spriteInfo.UV.Width, spriteInfo.UV.Height);
+                    spriteInfo = default;
+                }
+            }
+        }
     }
 }

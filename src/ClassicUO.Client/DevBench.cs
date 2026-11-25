@@ -1,4 +1,4 @@
-// CLEANUP(release): DevBench (scripted runs, CUO_FRAMESTATS, runtime renderer switching) is dev tooling; without
+// DevBench (scripted runs, CUO_FRAMESTATS, runtime renderer switching) is dev tooling; without
 // CUO_DEVTOOLS only the stub at the end of this file is compiled.
 #if CUO_DEVTOOLS
 using System;
@@ -13,7 +13,8 @@ namespace ClassicUO
     //   CUO_BENCH_GO="x y"  once in game, [go there, zoom 1, then measure
     //   CUO_FRAMESTATS=1    uncap the frame rate, force inactive throttling off, log per-phase timings every 5 s (FrameStats)
     //   CUO_BENCH_PLAN="name:x y:zoom;name:travel;name:walk;name:bodies;name:ltravel;name:glide;say:text;vsync:on|off"  measure each entry for CUO_BENCH_WINDOWS (default 3) windows, then quit
-    //     bodies: swap the player to a new body every 50 ms; ltravel: client-only teleports between towns every 2 s;
+    //     bodies: swap the player to a new body every 50 ms; equip: the player's first equipped item takes a new wearable
+    //     look every 500 ms (local; pop-in counters [popin], CUO_POPIN_SHOTS=dir[|pairs]); ltravel: client-only teleports between towns every 2 s;
     //     glide: client-only travel east from Britain at 25 tiles/s (ltravel/glide need no staff account)
     //     lswalk: [go 5156 2150, then walk the large-scale scene's lane (5141..5171, y 2150) end to end (tools/large-scale)
     //     bwalk: [go 1495 1528, then walk to 1495 1542 and back (a region edge, two chunk edges, a z 40 -> 30 slope),
@@ -33,23 +34,24 @@ namespace ClassicUO
     //   outrange:on|off sets NoColorObjectsOutOfRange; range:N sets the client view range locally (as the server's 0xC8)
     //   plan entry ecsdump:<hex serial>|player|nearest logs that serial's ECS entity (components, equipment slots, inputs, animation state) next to the legacy object's values ([ecsdump], E3)
     //   CUO_BENCH_TOPMOST=1 keep the window on top while benching (occluded windows are throttled)
+    //   plan entries set:<settings.json key>=<value> write a live switch for the session (never saved; EcsSessionDriver.ExecuteSetting); set:quality=low|medium|high applies a Graphics quality preset (GraphicsTiers)
     //   plan entries size:WxH|max change the CUO_BENCH_SIZE client area mid-plan (max = maximised window)
     //   plan entry gumps opens the paperdoll, backpack, journal and status bar (the UI allocation/parity scene); shots also save the UI render target
     //   plan mode gumpopen (name:gumpopen) opens large windows one by one, cold, and logs their gump decode cost ([bench-gumpopen]), then
     //   the gump picker check ([bench-gumppick]); CUO_BENCH_GUMPOPEN sets the list. eqhue:hex,... hues the player's equipped items locally
-    //   plan entries uicache:on|off switch the UI render cache (ui_render_cache, B8); CUO_UI_CACHE_CHECK=1|N compares the UI
-    //   target with a replay of the recordings and with a direct redraw every N frames (default 30)
+    //   CUO_UI_CACHE_CHECK=1|N compares the UI render cache's target (B8) with a replay of the recordings every N frames (default 30)
     //   plan entry minimap opens the minimap gump
     //   plan entry healthbars opens health bars for the player and the three nearest mobiles at the right edge
     //   plan entries prepdetail:on|off switch FrameStats' world prepare detail buckets (CUO_FRAMESTATS_PREP=1 starts with them on)
     //   plan entries skipmin:on|off switch skip_draw_when_minimized, minimized:on|off simulate a minimized window (no OS call); FrameStats frames stop while it is on
-    //   plan entries gpuskip:on|off switch the Gpu world prepare's skipping of baked land and statics (gpu_prepare_skip_baked)
-    //   plan entries itemcache:on|off switch its ground-item cache (gpu_prepare_item_cache), itemmixed:on|off its mixed tiles (gpu_prepare_item_cache_mixed, E7), fxserve:on|off its tiles holding effects (gpu_prepare_item_cache_effects, E6); effects:N:graphic[:blend[:radius[:z[:f|m|l]]]] spawns N client-side effects (fixed endless, moving, lightning) round the player, effects:0 removes every effect; name:lsreinit is reinit in the large-scale scene
-    //   plan entries w5:on|off switch the W5 shortcut that still has a switch (textskip)
-    //   plan entries textskip:on|off switch skipping the text layout of entities whose overhead texts all expired (text_skip_expired, W5)
-    //   pickscan:CxR hovers a C x R grid of the game view and compares the selection with that skipping off and on;
-    //   pickscan:CxR:pick_records compares picking from the T7b extract's records (SpritePickTable) off and on (both renderers);
+    //   plan entries gpuskip:, itemcache:, itemmixed:, fxserve:, w5:, textskip: and uicache: switched settings whose off paths are deleted; they are skipped
+    //   plan entry effects:N:graphic[:blend[:radius[:z[:f|m|l]]]] spawns N client-side effects (fixed endless, moving, lightning) round the player, effects:0 removes every effect; name:lsreinit is reinit in the large-scale scene
+    //   pickscan:CxR:pick_records hovers a C x R grid of the game view and compares picking from the T7b extract's records
+    //   (SpritePickTable) off and on (both renderers); pickscan:CxR without it (the baked-object skipping off and on) is skipped;
     //   cot:on|off switches the circle of transparency
+    //   altlights:on|off switches the alternative lights option; lightframes:N logs N consecutive frames of the light pass
+    //   and reads back the light target and the composited world ([light-frames], LightFrameLog; never measure with it);
+    //   CUO_LIGHT_FRAMES=N does the same for the first N frames of every measured scene (walk, travel, ...)
     //   name:reinit drops the GPU world pass every 2 s (recreated next frame, as on a facet change); name:reinitrt also drops
     //   the world render target (as at login). Each plan entry logs the world settle counters (WorldSettleGate) when it ends.
     //   CUO_WORLD_HOLD=0    never hold the last world frame after a discontinuity (observe only: the before/after baseline)
@@ -76,8 +78,26 @@ namespace ClassicUO
             (1823, 2821), (2899, 676), (2498, 392), (542, 985), (596, 2138), (4442, 1172), (1495, 1629)
         };
         private static int _planIndex, _travelIndex, _windowsAtStart;
+        private static bool _lightFramesStarted;
+        // CUO_LIGHT_FRAMES=N: every measured plan scene logs its first N frames' light pass (LightFrameLog)
+        private static readonly int _lightFramesScene = int.TryParse(Environment.GetEnvironmentVariable("CUO_LIGHT_FRAMES"), out int lf) ? lf : 0;
         private static ushort _ghostRestore, _bodyRestore;
         private static int _bodyNext, _bodiesShown, _glideX, _bwalkLegs, _bwalkDenies = -1;
+        private static int _equipNext, _equipShown;
+
+        // equipsrv: hats (Layer.Helmet) worn and taken off through the server (pick up 0x07, equip 0x13, drop 0x08 into the
+        // backpack; the server answers 0x2E): the candidates in the backpack, the hat worn at the start (restored at the end)
+        private static readonly string[] _esSeedTypes = { "WizardsHat", "TricorneHat", "JesterHat", "FeatheredHat" };
+        private static readonly uint[] _esCands = new uint[8];
+        private static int _esState, _esCandCount, _esIndex, _esSwaps, _esConfirmed, _esSeeded, _esCollects, _esHeldFrames;
+        private static uint _esOriginal, _esTarget, _esHeld;
+        private static long _esRestoreCap;
+        // the equip mode's wearables (chest armour, robes, cloaks, shirts, legs, boots, helms): distinct equipment animations
+        private static readonly ushort[] _equipGraphics =
+        {
+            0x1415, 0x13BF, 0x13CC, 0x13DB, 0x13EC, 0x144F, 0x1F03, 0x1515, 0x1F7B, 0x1EFD, 0x1F9F, 0x1541,
+            0x153B, 0x1F01, 0x1516, 0x1537, 0x152E, 0x1539, 0x1711, 0x170B, 0x1412, 0x1408, 0x140A, 0x13BB
+        };
 
         // cumulative world settle counters (WorldSettleGate): unsettled frames presented, frames held, hold durations
         private static void LogSettle(Game.Scenes.GameScene gs, string where)
@@ -85,8 +105,28 @@ namespace ClassicUO
             if (gs != null)
             {
                 Log.Info($"[settle] {where}: hold {(gs.Settle.HoldEnabled ? "on" : "off")}; {gs.Settle.Stats}");
+                Log.Info($"[popin] {where}: {Game.Scenes.PopInStats.Summary()}");
+                var gw = Client.Game.GetGpuWorld()?.World;
+                Log.Info($"[popin-ring] {where}: chunk_ring_prefetch {(Game.Map.Map.RingPrefetch ? "on" : "off")}; client chunks requested {Client.Game.UO.World?.Map?.RingRequested ?? 0}, Gpu pages prefetched {gw?.RingPrefetched ?? 0} (queued ahead {gw?.Pages.PrefetchQueued ?? 0}), page uploads {gw?.Pages.TotalUploads ?? 0}, evictions {gw?.Pages.Evictions ?? 0}, layers {gw?.Pages.Layers ?? 0}");
                 var db = Renderer.DecodeBudget.Shared;
                 Log.Info($"[decode-budget] {where}: peak in flight since the last line {db.TakeLogPeak() >> 10} KiB (all-time {db.PeakBytes >> 10}), cap {db.CapBytes >> 10} KiB, waiting {db.Waiting}");
+            }
+
+            CheckerStep(where);
+        }
+
+        // gpu-popin: the asset/look checkers summarise per plan step, from the step's teleport to its end (arrivals land in the
+        // settle before "measuring"), so the off and on arms compare scene by scene; null starts a window
+        private static void CheckerStep(string where)
+        {
+            if (ClassicUO.Loop.AssetWakeCheck.On)
+            {
+                ClassicUO.Loop.AssetWakeCheck.Step(where);
+            }
+
+            if (LookPrefetch.Check)
+            {
+                LookPrefetchCheck.Step(where);
             }
         }
 
@@ -827,7 +867,7 @@ namespace ClassicUO
                 {
                     Log.Info($"[bench-gumpopen] {_gumpOpenName}: worst frame {_gumpOpenWorst * 1000.0 / sec:0.00} ms in 1.5 s, " +
                              $"main-thread gump decodes {Renderer.Gumps.Gump.TotalSyncLoads - _gumpOpenLoads0} " +
-                             $"({(Renderer.Gumps.Gump.TotalSyncTicks - _gumpOpenTicks0) * 1000.0 / sec:0.000} ms), prefetched {Renderer.Gumps.Gump.TotalPrefetched - _gumpOpenPf0} ({(Renderer.Gumps.Gump.TotalPrefetchTicks - _gumpOpenPfTicks0) * 1000.0 / sec:0.000} ms), open call {_gumpOpenCall * 1000.0 / sec:0.000} ms, main-thread art decodes {Renderer.Arts.Art.TotalSyncLoads - _gumpOpenArtLoads0} ({(Renderer.Arts.Art.TotalSyncTicks - _gumpOpenArtTicks0) * 1000.0 / sec:0.000} ms), art prefetched {Renderer.Arts.Art.TotalPrefetched - _gumpOpenArtPf0} ({(Renderer.Arts.Art.TotalPrefetchTicks - _gumpOpenArtPfTicks0) * 1000.0 / sec:0.000} ms, art_container_prefetch {Game.Map.ContentsArt.Enabled}), pack {game.UO.FileManager.Gumps.FromPack}, {TextStats()}, gumps open: {string.Join(",", System.Linq.Enumerable.Select(Game.Managers.UIManager.Gumps, g => g.GetType().Name))}");
+                             $"({(Renderer.Gumps.Gump.TotalSyncTicks - _gumpOpenTicks0) * 1000.0 / sec:0.000} ms), prefetched {Renderer.Gumps.Gump.TotalPrefetched - _gumpOpenPf0} ({(Renderer.Gumps.Gump.TotalPrefetchTicks - _gumpOpenPfTicks0) * 1000.0 / sec:0.000} ms), open call {_gumpOpenCall * 1000.0 / sec:0.000} ms, main-thread art decodes {Renderer.Arts.Art.TotalSyncLoads - _gumpOpenArtLoads0} ({(Renderer.Arts.Art.TotalSyncTicks - _gumpOpenArtTicks0) * 1000.0 / sec:0.000} ms), art prefetched {Renderer.Arts.Art.TotalPrefetched - _gumpOpenArtPf0} ({(Renderer.Arts.Art.TotalPrefetchTicks - _gumpOpenArtPfTicks0) * 1000.0 / sec:0.000} ms, art_container_prefetch {Game.Map.ContentsArt.Enabled}), {TextStats()}, gumps open: {string.Join(",", System.Linq.Enumerable.Select(Game.Managers.UIManager.Gumps, g => g.GetType().Name))}");
                     _gumpOpenName = null;
                 }
             }
@@ -931,8 +971,7 @@ namespace ClassicUO
         private static string TextStats() =>
             $"text: unicode pages read {Assets.FontsLoader.StatPageLoads - _textPages0} ({(Assets.FontsLoader.StatPageTicks - _textTicks0) * 1000.0 / Stopwatch.Frequency:0.000} ms), " +
             $"ASCII fonts read {Assets.FontsLoader.StatAsciiLoads - _textAscii0}, cliloc strings created {ClilocStrings() - _textStrings0}; " +
-            $"since startup: unicode pages {Assets.FontsLoader.StatPageLoads} ({Assets.FontsLoader.StatPageTicks * 1000.0 / Stopwatch.Frequency:0.000} ms), ASCII fonts {Assets.FontsLoader.StatAsciiLoads}, cliloc strings {ClilocStrings()} " +
-            $"(fonts {(Client.Game.UO.FileManager.Fonts.UnicodeFromPack ? "pack" : "MUL")}, cliloc {(Client.Game.UO.FileManager.Clilocs.FromPack ? "pack" : "MUL")})";
+            $"since startup: unicode pages {Assets.FontsLoader.StatPageLoads} ({Assets.FontsLoader.StatPageTicks * 1000.0 / Stopwatch.Frequency:0.000} ms), ASCII fonts {Assets.FontsLoader.StatAsciiLoads}, cliloc strings {ClilocStrings()}";
 
         private static void RenderTooltips(World world, int count)
         {
@@ -965,8 +1004,8 @@ namespace ClassicUO
             Log.Info($"[bench-gumpopen] tooltips: {shown} rendered");
         }
 
-        // gump picking: each gump's picker answers on a 2-px grid (one bit per point, FNV-1a hashed; compare a pack run
-        // with a CUO_PACK_GUMPS=0 run), then a click-through check: hit-testing a plain gump showing the paperdoll at a
+        // gump picking: each gump's picker answers on a 2-px grid (one bit per point, FNV-1a hashed; compare two builds'
+        // runs), then a click-through check: hit-testing a plain gump showing the paperdoll at a
         // transparent and at a visible texel must find nothing and the picture.
         private static void GumpPickCheck(World world)
         {
@@ -1027,7 +1066,7 @@ namespace ClassicUO
             var g = new Game.UI.Gumps.Gump(world, 0, 0) { X = 600, Y = 100, CanMove = true, CanCloseWithRightClick = true };
             int x = 0;
             var ids = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(list.Split(',', StringSplitOptions.RemoveEmptyEntries), h => (uint)Convert.ToUInt16(h, 16)));
-            // what the server gump path does before building its controls (PacketHandlers.PrefetchLayoutGumps)
+            // what the server gump path does before building its controls (GumpFactory.PrefetchLayoutGumps)
             Client.Game.UO.Gumps.Prefetch(ids);
 
             foreach (var id in ids)
@@ -1252,8 +1291,9 @@ namespace ClassicUO
             if (_mouse.HasValue && game.Scene is Game.Scenes.GameScene scene)
             {
                 Input.Mouse.Position = _mouse.Value;
+                Input.Mouse.PositionF = new Microsoft.Xna.Framework.Vector2(_mouse.Value.X + 0.5f, _mouse.Value.Y + 0.5f);
                 scene.Camera.Update(true, Time.Delta, _mouse.Value);
-                SelectedObject.TranslatedMousePositionByViewport = scene.Camera.MouseToWorldPosition();
+                SelectedObject.TranslatedMousePositionByViewport = scene.MouseToWorld();
             }
         }
 
@@ -1414,8 +1454,19 @@ namespace ClassicUO
             {
                 vp.ResizeGameWindow(new Microsoft.Xna.Framework.Point(game.Window.ClientBounds.Width, game.Window.ClientBounds.Height));
                 vp.SetGameWindowPosition(new Microsoft.Xna.Framework.Point(-5, -5));
+
+                if (_viewport is { } r && Configuration.ProfileManager.CurrentProfile is { } vpProfile)
+                {
+                    vpProfile.GameWindowFullSize = false;
+                    vp.SetViewportSize(new Microsoft.Xna.Framework.Point(r.Width, r.Height));
+                    vp.SetGameWindowPosition(new Microsoft.Xna.Framework.Point(r.X - Game.UI.Gumps.WorldViewportGump.BORDER_WIDTH,
+                        r.Y - Game.UI.Gumps.WorldViewportGump.BORDER_WIDTH));
+                }
             }
         }
+
+        // viewport: plan step (ApplySize keeps it at every spot)
+        private static Microsoft.Xna.Framework.Rectangle? _viewport;
 
         private static void LogSize(GameController game)
         {
@@ -1462,24 +1513,18 @@ namespace ClassicUO
             Log.Info($"[bench] {entry}: spawned");
         }
 
-        private static int _scanCols, _scanRows, _scanLeft, _scanPhase, _scanFrames, _scanWait, _scanSame, _scanDiff, _scanEmpty;
+        private static int _scanCols, _scanRows, _scanLeft, _scanPhase, _scanFrames, _scanSame, _scanDiff, _scanEmpty;
         private static ulong _scanLastPresent;
         private static ulong _flipLastPresent;
+        // pickscan (T7b part 2b): picking from the extract's records (SpritePickTable.ReadOverride) off, then on
         private static string _scanOff;
-        // pickscan's pick_records mode (T7b part 2b): picking from the extract's records (SpritePickTable.ReadOverride) off, then on
-        private static bool _scanPickRecords;
-
-        private static string ScanWhat => _scanPickRecords ? "pick_records" : "skip";
-
-        // frames a point may wait for the Gpu prepare's skipping to become active before the scan gives up
-        private const int SCAN_WAIT_LIMIT = 600;
 
         private static string Describe(object o)
         {
             return o is Game.GameObjects.GameObject g ? $"{g.GetType().Name} 0x{g.Graphic:X4} at {g.X},{g.Y},{g.Z}" : o?.GetType().Name ?? "nothing";
         }
 
-        // pickscan: per grid point, 3 frames with skipping off, then skipping on until it is active plus 3 frames
+        // pickscan: per grid point, 3 frames with pick_records off, then 3 frames with it on
         private static void UpdatePickScan(GameController game, Game.Scenes.GameScene gs)
         {
             // Picking is produced by Draw. Polling Updates between two presents must not advance the comparison.
@@ -1499,50 +1544,23 @@ namespace ClassicUO
                 b.Y + (int)((index / _scanCols + 0.5f) * b.Height / _scanRows)
             );
             HoldMouse(game);
-            var settings = Configuration.Settings.GlobalSettings;
             _scanFrames++;
 
             if (_scanPhase == 0)
             {
-                if (_scanPickRecords)
-                {
-                    Game.Scenes.SpritePickTable.ReadOverride = false;
-                }
-                else
-                {
-                    settings.GpuPrepareSkipBaked = false;
-                }
+                Game.Scenes.SpritePickTable.ReadOverride = false;
 
                 if (_scanFrames >= 3)
                 {
                     _scanOff = Describe(SelectedObject.Object);
-
-                    if (_scanPickRecords)
-                    {
-                        Game.Scenes.SpritePickTable.ReadOverride = true;
-                    }
-                    else
-                    {
-                        settings.GpuPrepareSkipBaked = true;
-                    }
-
+                    Game.Scenes.SpritePickTable.ReadOverride = true;
                     _scanPhase = 1;
                     _scanFrames = 0;
                 }
             }
             else if (_scanPhase == 1)
             {
-                if (!_scanPickRecords && !gs.IsGpuPrepareSkipping)
-                {
-                    _scanFrames = 0;
-
-                    if (++_scanWait > SCAN_WAIT_LIMIT)
-                    {
-                        Log.Warn($"[bench-scan] abandoned at point {index}: the Gpu prepare's skipping wasn't active after {SCAN_WAIT_LIMIT} frames; {_scanSame} same, {_scanDiff} different so far");
-                        EndPickScan();
-                    }
-                }
-                else if (_scanFrames >= 3)
+                if (_scanFrames >= 3)
                 {
                     string on = Describe(SelectedObject.Object);
 
@@ -1554,17 +1572,15 @@ namespace ClassicUO
                     else
                     {
                         _scanDiff++;
-                        string what = ScanWhat;
-                        Log.Info($"[bench-scan] point {index} mouse {_mouse}: {what} off picks {_scanOff}, {what} on picks {on}");
+                        Log.Info($"[bench-scan] point {index} mouse {_mouse}: pick_records off picks {_scanOff}, pick_records on picks {on}");
                     }
 
                     _scanPhase = 0;
                     _scanFrames = 0;
-                    _scanWait = 0;
 
                     if (--_scanLeft == 0)
                     {
-                        Log.Info($"[bench-scan] done{(_scanPickRecords ? $" ({ScanWhat})" : "")}: {_scanSame} same ({_scanEmpty} of them nothing), {_scanDiff} different");
+                        Log.Info($"[bench-scan] done (pick_records): {_scanSame} same ({_scanEmpty} of them nothing), {_scanDiff} different");
                         EndPickScan();
                     }
                 }
@@ -1581,18 +1597,201 @@ namespace ClassicUO
 
         private static void EndPickScan()
         {
-            if (_scanPickRecords)
-            {
-                _scanPickRecords = false;
-                Game.Scenes.SpritePickTable.ReadOverride = null;
-            }
-
+            Game.Scenes.SpritePickTable.ReadOverride = null;
             _scanLeft = 0;
             _mouse = null;
             Input.Mouse.Override = null;
         }
 
         // name:x y:zoom measures a fixed spot; name:travel teleports between towns every 2 s; name:walk paths back and forth near Britain.
+        // equipsrv, every step: open the backpack, find (or add, staff command) hats in it, then alternately wear the next
+        // candidate and the starting hat, each swap through the server: the worn hat is picked up and dropped into the
+        // backpack, the new one picked up and equipped. restore: only bring the starting hat back.
+        private static void EquipServerFrame(World world, long now, long sec, bool restore)
+        {
+            Game.GameObjects.Item pack = world.Player.FindItemByLayer(Layer.Backpack);
+
+            if (pack == null)
+            {
+                _travelAt = now + sec;
+
+                return;
+            }
+
+            Game.GameObjects.Item worn = world.Player.FindItemByLayer(Layer.Helmet);
+
+            switch (_esState)
+            {
+                case 0:
+                    GameActions.DoubleClick(world, pack.Serial);
+                    _esOriginal = worn?.Serial ?? 0;
+                    _esIndex = _esSwaps = _esConfirmed = _esSeeded = _esCollects = 0;
+                    _esTarget = 0;
+                    _esRestoreCap = 0;
+                    _esState = 1;
+                    _travelAt = now + sec;
+
+                    break;
+
+                case 1:
+                    _esCandCount = 0;
+
+                    foreach (Game.GameObjects.Item item in world.State.Children(pack))
+                    {
+                        if (item.ItemData.IsWearable && item.ItemData.Layer == (byte)Layer.Helmet && _esCandCount < _esCands.Length)
+                        {
+                            _esCands[_esCandCount++] = item.Serial;
+                        }
+                    }
+
+                    if (_esCandCount < 3 && _esSeeded < _esSeedTypes.Length && _esCollects++ < 8)
+                    {
+                        GameActions.Say($"[self addtopack {_esSeedTypes[_esSeeded++]}");
+                        _travelAt = now + sec / 2;
+
+                        break;
+                    }
+
+                    Log.Info($"[bench] equipsrv: {_esCandCount} hats in the backpack, starting hat 0x{_esOriginal:X8}");
+                    _esState = _esCandCount > 0 ? 2 : 9;
+                    _travelAt = now;
+
+                    break;
+
+                case 2:
+                    if (_esTarget != 0 && worn?.Serial == _esTarget)
+                    {
+                        _esConfirmed++;
+                    }
+
+                    if (restore)
+                    {
+                        _esTarget = _esOriginal;
+                    }
+                    else
+                    {
+                        // the candidates in turn, the starting hat after each (none: the candidates only)
+                        _esTarget = _esOriginal != 0 && (_esIndex & 1) == 1 ? _esOriginal : _esCands[(_esIndex >> (_esOriginal != 0 ? 1 : 0)) % _esCandCount];
+                        _esIndex++;
+                    }
+
+                    if (worn != null && worn.Serial != _esTarget)
+                    {
+                        EquipServerLift(world, worn.Serial, 4);
+                        _travelAt = now;
+
+                        break;
+                    }
+
+                    _esState = 3;
+                    _travelAt = now;
+
+                    break;
+
+                case 3:
+                    if (_esTarget != 0 && worn?.Serial != _esTarget && EquipServerLift(world, _esTarget, 5))
+                    {
+                        _travelAt = now;
+
+                        break;
+                    }
+
+                    _esState = 2;
+                    _travelAt = now + sec * 3 / 5;
+
+                    break;
+
+                case 4:
+                case 5:
+                    // the drop (4) or equip (5) goes out once the client has removed the lifted item (World.ObjectToRemove,
+                    // the frame after the pick up): sent in the pick-up frame, the server's answer (0x25/0x2E) arrived
+                    // before that removal and the removal then deleted the item the server had just placed
+                    if (world.ObjectToRemove == _esHeld && _esHeldFrames++ < 120)
+                    {
+                        break;
+                    }
+
+                    if (_esState == 4)
+                    {
+                        GameActions.DropItem(_esHeld, 0xFFFF, 0xFFFF, 0, pack.Serial);
+                        _esState = 3;
+                        _travelAt = now + sec * 2 / 5;
+                    }
+                    else
+                    {
+                        GameActions.Equip(world);
+                        _esSwaps++;
+                        _esState = 2;
+                        _travelAt = now + sec * 3 / 5;
+                    }
+
+                    // a drop or equip the client refused to send (no hold) must not leave the cursor holding the item
+                    if (Client.Game.UO.GameCursor.ItemHold.Enabled)
+                    {
+                        Client.Game.UO.GameCursor.ItemHold.Clear();
+                    }
+
+                    _esHeld = 0;
+
+                    break;
+
+                default:
+                    _travelAt = now + sec;
+
+                    break;
+            }
+        }
+
+        // equipsrv: lifts the item (0x07); the drop or equip follows in state next once the client removed it
+        private static bool EquipServerLift(World world, uint serial, int next)
+        {
+            if (!GameActions.PickUp(world, serial, 0, 0))
+            {
+                return false;
+            }
+
+            _esHeld = serial;
+            _esHeldFrames = 0;
+            _esState = next;
+
+            return true;
+        }
+
+        private static bool EquipServerRestored(World world, long now, long sec)
+        {
+            Game.GameObjects.Item worn = world.Player.FindItemByLayer(Layer.Helmet);
+            bool done = _esState == 0 || _esState == 9 || (_esOriginal == 0 ? worn == null : worn?.Serial == _esOriginal);
+
+            if (_esRestoreCap == 0)
+            {
+                _esRestoreCap = now + sec * 8;
+            }
+
+            if (!done && now < _esRestoreCap)
+            {
+                if (now >= _travelAt)
+                {
+                    if (_esOriginal == 0 && worn != null && _esState != 4)
+                    {
+                        // no starting hat: take the last one off (lift now, drop into the backpack in a later frame)
+                        EquipServerLift(world, worn.Serial, 4);
+                        _travelAt = now;
+                    }
+                    else
+                    {
+                        EquipServerFrame(world, now, sec, true);
+                    }
+                }
+
+                return false;
+            }
+
+            Log.Info($"[bench] equipsrv: {_esSwaps} equip requests, {_esConfirmed} confirmed by the server, starting hat {(done ? "restored" : "NOT restored")}");
+            _esState = 0;
+
+            return true;
+        }
+
         private static void UpdatePlan(GameController game, long now)
         {
             var world = game.UO.World;
@@ -1731,6 +1930,33 @@ namespace ClassicUO
 
                     _travelAt = now + sec / 20;
                 }
+                else if (mode == "equip" && now >= _travelAt)
+                {
+                    // new equipment on a visible human (local only): the first equipped item (not backpack, hair, beard,
+                    // mount) takes the next wearable graphic every 500 ms, as a server equip change of its look
+                    Game.GameObjects.Item target = null;
+
+                    foreach (Game.GameObjects.Item item in world.State.Children(world.Player))
+                    {
+                        if (item.Layer != Game.Data.Layer.Backpack && item.Layer != Game.Data.Layer.Hair && item.Layer != Game.Data.Layer.Beard
+                            && item.Layer != Game.Data.Layer.Mount && item.Layer != Game.Data.Layer.Bank && (target == null || item.Layer < target.Layer))
+                        {
+                            target = item;
+                        }
+                    }
+
+                    if (target != null && _equipNext < _equipGraphics.Length)
+                    {
+                        world.Writer.SetLocalItemLook(target, _equipGraphics[_equipNext++], target.Hue);
+                        _equipShown++;
+                    }
+
+                    _travelAt = now + sec / 2;
+                }
+                else if (mode == "equipsrv" && now >= _travelAt)
+                {
+                    EquipServerFrame(world, now, sec, false);
+                }
                 else if (mode == "lswalk" && !world.Player.Pathfinder.AutoWalking && now >= _travelAt)
                 {
                     // the large-scale scene's lane (tools/large-scale/make_scene.py): end to end through 2,000 mobiles
@@ -1776,12 +2002,23 @@ namespace ClassicUO
 
                 if (FrameStats ? ClassicUO.FrameStats.WindowsReported - _windowsAtStart >= _planWindows : now >= _stepAt)
                 {
+                    // equipsrv: the step ends once the starting hat is worn again (at most 8 s later)
+                    if (mode == "equipsrv" && !EquipServerRestored(world, now, sec))
+                    {
+                        return;
+                    }
+
                     ClassicUO.FrameStats.StopWindow();
                     world.Player.Pathfinder.StopAutoWalk();
 
                     if (mode == "ui")
                     {
                         UiSceneEnd(world, gs);
+                    }
+
+                    if (mode == "equip")
+                    {
+                        Log.Info($"[bench] equip: {_equipShown} equipment looks shown");
                     }
 
                     if (_bodyRestore != 0)
@@ -1794,6 +2031,7 @@ namespace ClassicUO
                     Log.Info($"[bench] {_plan[_planIndex]} done at {world.Player.X},{world.Player.Y},{world.Player.Z}, mobiles {world.Mobiles.Count}, items {world.Items.Count}, " +
                              $"{_planFrames * (double)sec / (now - _planStart):0} loops/s, {(game.PresentedFrameCount - _presentsAtStart) * (double)sec / (now - _planStart):0} presented fps, {(Renderer.UltimaBatcher2D.EffectApplies - _appliesAtStart) / (double)Math.Max(1UL, game.PresentedFrameCount - _presentsAtStart):0.0} effect applies/present");
                     LogSettle(gs, _plan[_planIndex]);
+                    Game.Scenes.LightFrameLog.Stop();
                     _planIndex++;
                     _step = 1;
                     _stepAt = now + sec;
@@ -1821,6 +2059,7 @@ namespace ClassicUO
                     {
                         LogSettle(gs, "plan done");
                         Log.Info("[bench] plan done");
+                        Log.Info($"[pack] decodes: {Uo.Pack.PackDecodeCounts.Summary()}");
                         _step = 99;
 
                         if (_exit)
@@ -1839,28 +2078,50 @@ namespace ClassicUO
                         break;
                     }
 
-                    if (_plan[_planIndex].StartsWith("presentchange:"))
+                    if (_plan[_planIndex].StartsWith("set:"))
                     {
-                        Configuration.Settings.GlobalSettings.PresentOnChange = _plan[_planIndex] == "presentchange:on";
-                        Log.Info($"[bench] present_on_change {Configuration.Settings.GlobalSettings.PresentOnChange}");
+                        ClassicUO.Game.EcsSessionDriver.ExecuteSetting("setting", _plan[_planIndex].Substring(4).Split('=', 2));
                         _planIndex++;
-                        break;
-                    }
+                        _stepAt = now + sec;
 
-                    if (_plan[_planIndex].StartsWith("animdue:"))
-                    {
-                        Configuration.Settings.GlobalSettings.PresentOnChangeAnimDue = _plan[_planIndex] == "animdue:on";
-                        Log.Info($"[bench] present_on_change_anim_due {Configuration.Settings.GlobalSettings.PresentOnChangeAnimDue}");
-                        _planIndex++;
                         break;
                     }
 
                     if (_plan[_planIndex].StartsWith("vsync:"))
                     {
                         game.SetVSync(_plan[_planIndex] == "vsync:on");
-                        Log.Info($"[bench] vsync {game.GraphicManager.SynchronizeWithVerticalRetrace}, present interval {game.GraphicsDevice.PresentationParameters.PresentationInterval}");
+                        Log.Info($"[bench] vsync {game.GraphicManager.SynchronizeWithVerticalRetrace}, present interval {game.GraphicsDevice.PresentationParameters.PresentationInterval}, present mode {game.PresentMode}");
                         _planIndex++;
                         _stepAt = now + sec * 2;
+
+                        break;
+                    }
+
+                    if (_plan[_planIndex].StartsWith("altlights:") && Configuration.ProfileManager.CurrentProfile is { } altProfile)
+                    {
+                        altProfile.UseAlternativeLights = _plan[_planIndex] == "altlights:on";
+                        Log.Info($"[bench] alternative lights {altProfile.UseAlternativeLights}");
+                        _planIndex++;
+                        _stepAt = now + sec;
+
+                        break;
+                    }
+
+                    if (_plan[_planIndex].StartsWith("lightframes:"))
+                    {
+                        // waits in place until the probe has logged its frames (Game.Scenes.LightFrameLog)
+                        if (!Game.Scenes.LightFrameLog.Active && !_lightFramesStarted)
+                        {
+                            Game.Scenes.LightFrameLog.Start(int.Parse(_plan[_planIndex].Substring(12)));
+                            _lightFramesStarted = true;
+                        }
+                        else if (!Game.Scenes.LightFrameLog.Active)
+                        {
+                            _lightFramesStarted = false;
+                            _planIndex++;
+                        }
+
+                        _stepAt = now + sec / 10;
 
                         break;
                     }
@@ -1916,6 +2177,20 @@ namespace ClassicUO
                         break;
                     }
 
+                    // viewport:W H X Y (after size:): the game viewport W x H at X,Y (UI units) instead of filling the window, kept
+                    // at every spot; viewport:off fills the window again. ui_border_bake timing needs a border around it.
+                    if (_plan[_planIndex].StartsWith("viewport:"))
+                    {
+                        string[] v = _plan[_planIndex].Substring(9).Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        _viewport = v.Length == 4 ? new Microsoft.Xna.Framework.Rectangle(int.Parse(v[2]), int.Parse(v[3]), int.Parse(v[0]), int.Parse(v[1])) : null;
+                        ApplySize(game);
+                        Log.Info($"[bench] viewport {(_viewport.HasValue ? _viewport.Value.ToString() : "fills the window")}");
+                        _planIndex++;
+                        _stepAt = now + sec * 2;
+
+                        break;
+                    }
+
                     if (_plan[_planIndex].StartsWith("flip:"))
                     {
                         // flip:N[:frames[:walk]] toggles the world renderer N times, every `frames` frames (default 1), ending on gpu
@@ -1941,28 +2216,24 @@ namespace ClassicUO
 
                     if (_plan[_planIndex].StartsWith("pickscan:") && gs != null)
                     {
-                        // pickscan:CxR hovers a C x R grid over the game view; at each point the selection with the Gpu
-                        // prepare's skipping off and then on must be the same object
-                        bool pickRecordsMode = _plan[_planIndex].EndsWith(":pick_records");
-
-                        if (!pickRecordsMode && (!Configuration.Settings.GlobalSettings.UseGpuWorldRenderer || game.GetGpuWorld() == null))
+                        // pickscan:CxR:pick_records hovers a C x R grid over the game view; at each point the selection with
+                        // pick_records off and then on must be the same object
+                        if (!_plan[_planIndex].EndsWith(":pick_records"))
                         {
-                            // Legacy has no Gpu prepare, so its skipping never becomes active and the scan would never end
-                            Log.Info($"[bench-scan] {_plan[_planIndex]} skipped: the Gpu world renderer isn't active");
+                            // the skip mode compared the baked-object skipping off and on; that switch is retired
+                            Log.Info($"[bench-scan] {_plan[_planIndex]} skipped: only the pick_records mode is left");
                             _planIndex++;
 
                             break;
                         }
 
                         string[] g = _plan[_planIndex].Substring(9).Split(':')[0].Split('x');
-                        _scanPickRecords = pickRecordsMode;
                         _scanCols = int.Parse(g[0]);
                         _scanRows = int.Parse(g[1]);
                         _scanLeft = _scanCols * _scanRows;
                         _scanPhase = 0;
                         _scanFrames = 0;
                         _scanLastPresent = game.PresentedFrameCount;
-                        _scanWait = 0;
                         _scanSame = _scanDiff = _scanEmpty = 0;
                         Log.Info($"[bench-scan] {_plan[_planIndex]} at {world.Player.X},{world.Player.Y},{world.Player.Z} zoom {gs.Camera.Zoom:0.0}");
                         _planIndex++;
@@ -1980,63 +2251,15 @@ namespace ClassicUO
                         break;
                     }
 
-                    if (_plan[_planIndex].StartsWith("uicache:"))
+                    // the Gpu prepare's baked-object skipping and ground-item cache switches and W5's text skip, retired with their
+                    // off paths: older plans still name them, so they are skipped
+                    if (_plan[_planIndex].StartsWith("gpuskip:") || _plan[_planIndex].StartsWith("itemcache:") ||
+                        _plan[_planIndex].StartsWith("itemmixed:") || _plan[_planIndex].StartsWith("fxserve:") ||
+                        _plan[_planIndex].StartsWith("w5:") || _plan[_planIndex].StartsWith("textskip:") ||
+                        _plan[_planIndex].StartsWith("uicache:"))
                     {
-                        Configuration.Settings.GlobalSettings.UiRenderCache = _plan[_planIndex] == "uicache:on";
-                        Log.Info($"[bench] ui render cache: {Configuration.Settings.GlobalSettings.UiRenderCache}");
+                        Log.Info($"[bench] {_plan[_planIndex]} skipped: that switch has no off path any more");
                         _planIndex++;
-                        _stepAt = now + sec;
-
-                        break;
-                    }
-
-                    if (_plan[_planIndex].StartsWith("itemcache:"))
-                    {
-                        Configuration.Settings.GlobalSettings.GpuPrepareItemCache = _plan[_planIndex] == "itemcache:on";
-                        Log.Info($"[bench] gpu prepare caches ground items: {Configuration.Settings.GlobalSettings.GpuPrepareItemCache}");
-                        _planIndex++;
-                        _stepAt = now + sec;
-
-                        break;
-                    }
-
-                    if (_plan[_planIndex].StartsWith("fxserve:"))
-                    {
-                        Configuration.Settings.GlobalSettings.GpuPrepareItemCacheEffects = _plan[_planIndex] == "fxserve:on";
-                        Log.Info($"[bench] gpu item cache serves tiles with effects: {Configuration.Settings.GlobalSettings.GpuPrepareItemCacheEffects}");
-                        _planIndex++;
-                        _stepAt = now + sec;
-
-                        break;
-                    }
-
-                    if (_plan[_planIndex].StartsWith("itemmixed:"))
-                    {
-                        Configuration.Settings.GlobalSettings.GpuPrepareItemCacheMixed = _plan[_planIndex] == "itemmixed:on";
-                        Log.Info($"[bench] gpu item cache serves mixed tiles: {Configuration.Settings.GlobalSettings.GpuPrepareItemCacheMixed}");
-                        _planIndex++;
-                        _stepAt = now + sec;
-
-                        break;
-                    }
-
-                    if (_plan[_planIndex].StartsWith("w5:"))
-                    {
-                        var w5s = Configuration.Settings.GlobalSettings;
-                        w5s.TextSkipExpired = _plan[_planIndex] == "w5:on";
-                        Log.Info($"[bench] W5 update shortcuts: {w5s.TextSkipExpired}");
-                        _planIndex++;
-                        _stepAt = now + sec;
-
-                        break;
-                    }
-
-                    if (_plan[_planIndex].StartsWith("textskip:"))
-                    {
-                        Configuration.Settings.GlobalSettings.TextSkipExpired = _plan[_planIndex] == "textskip:on";
-                        Log.Info($"[bench] overhead text pass skips expired texts: {Configuration.Settings.GlobalSettings.TextSkipExpired}");
-                        _planIndex++;
-                        _stepAt = now + sec;
 
                         break;
                     }
@@ -2065,16 +2288,6 @@ namespace ClassicUO
                     {
                         Configuration.Settings.GlobalSettings.SkipDrawWhenMinimized = _plan[_planIndex] == "skipmin:on";
                         Log.Info($"[bench] skip draw when minimized: {Configuration.Settings.GlobalSettings.SkipDrawWhenMinimized}");
-                        _planIndex++;
-                        _stepAt = now + sec;
-
-                        break;
-                    }
-
-                    if (_plan[_planIndex].StartsWith("gpuskip:"))
-                    {
-                        Configuration.Settings.GlobalSettings.GpuPrepareSkipBaked = _plan[_planIndex] == "gpuskip:on";
-                        Log.Info($"[bench] gpu prepare skips baked land and statics: {Configuration.Settings.GlobalSettings.GpuPrepareSkipBaked}");
                         _planIndex++;
                         _stepAt = now + sec;
 
@@ -2440,7 +2653,24 @@ namespace ClassicUO
                         gs.Camera.Zoom = zoom;
                     }
 
-                    GameActions.Say(mode == "bwalk" ? "[go 1495 1528" : mode == "lswalk" || mode == "lsreinit" || mode == "lsgumpopen" ? "[go 5156 2150" : mode == "travel" || mode == "walk" || mode == "bodies" || mode == "ltravel" || mode == "glide" || mode == "reinit" || mode == "reinitrt" || mode == "ui" || mode == "gumpopen" ? "[go 1495 1629" : $"[go {mode}");
+                    CheckerStep(null);
+                    // walk / lswalk: every entry starts with the same leg. The direction used to carry over from the entry
+                    // before, so arms in different plan positions walked the lane in a different phase (vmw-cost round 2:
+                    // the middle arm of an off/on/onw triple saw another part of the large scene in each window)
+                    _walkBack = false;
+                    // the same for the other moving modes: travel/ltravel restart the route, glide its line, bwalk its leg parity
+                    // and server-deny baseline
+                    _travelIndex = 0;
+                    _glideX = 0;
+                    _bwalkLegs = 0;
+                    _bwalkDenies = -1;
+
+                    if (world.Player != null && world.Player.Pathfinder.AutoWalking)
+                    {
+                        world.Player.Pathfinder.StopAutoWalk();
+                    }
+
+                    GameActions.Say(mode == "bwalk" ? "[go 1495 1528" : mode == "lswalk" || mode == "lsreinit" || mode == "lsgumpopen" ? "[go 5156 2150" : mode == "travel" || mode == "walk" || mode == "bodies" || mode == "equip" || mode == "equipsrv" || mode == "ltravel" || mode == "glide" || mode == "reinit" || mode == "reinitrt" || mode == "ui" || mode == "gumpopen" ? "[go 1495 1629" : $"[go {mode}");
                     _step = 2;
                     _stepAt = now + sec * 8;
 
@@ -2462,6 +2692,12 @@ namespace ClassicUO
 
                     Log.Info($"[bench] {_plan[_planIndex]} at {world.Player.X},{world.Player.Y},{world.Player.Z} zoom {gs?.Camera.Zoom:0.0}, mobiles {world.Mobiles.Count}, items {world.Items.Count}; measuring");
                     _windowsAtStart = ClassicUO.FrameStats.WindowsReported;
+
+                    if (_lightFramesScene > 0)
+                    {
+                        Game.Scenes.LightFrameLog.Start(_lightFramesScene);
+                    }
+
                     _travelAt = now;
                     _planStart = now;
                     _planFrames = 0;
@@ -2485,7 +2721,7 @@ namespace ClassicUO
 #else
 namespace ClassicUO
 {
-    // CLEANUP(release): the release build's DevBench: never enabled, so FrameStats and every bench hook stay off.
+    // the release build's DevBench: never enabled, so FrameStats and every bench hook stay off.
     internal static class DevBench
     {
         public static readonly bool FrameStats = false;

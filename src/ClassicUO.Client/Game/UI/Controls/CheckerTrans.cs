@@ -54,7 +54,7 @@ namespace ClassicUO.Game.UI.Controls
         //    AcceptMouseInput = false;
         //}
 
-        public CheckerTrans(List<string> parts)
+        public CheckerTrans(GumpArgs parts)
         {
             X = int.Parse(parts[1]);
             Y = int.Parse(parts[2]);
@@ -82,27 +82,7 @@ namespace ClassicUO.Game.UI.Controls
 
             //batcher.SetStencil(_checkerStencil.Value);
 
-            renderLists.AddGumpNoAtlas
-            (
-                (batcher) =>
-                {
-                    batcher.Draw
-                    (
-                        SolidColorTextureCache.GetTexture(Color.Black),
-                        new Rectangle
-                        (
-                            x,
-                            y,
-                            Width,
-                            Height
-                        ),
-                        hueVector,
-                        layerDepth
-                    );
-
-                    return true;
-                }
-            );
+            renderLists.AddGumpNoAtlas(GumpCommand.SpriteStretched(SolidColorTextureCache.GetTexture(Color.Black), new Rectangle(x, y, Width, Height), hueVector, layerDepth));
 
             
 

@@ -39,11 +39,38 @@ namespace ClassicUO
         public ClientFlags Protocol { get; set; }
         public string ClientPath { get; private set; }
         public UOFileManager FileManager { get; private set; }
+#if CUO_DEVTOOLS
+        public FontLayoutCheck FontLayoutCheck { get; } = new FontLayoutCheck();
+        public Game.UI.Gumps.GumpResendCheck GumpResendCheck { get; } = new Game.UI.Gumps.GumpResendCheck();
+#endif
 
 
         public UltimaOnline()
         {
 
+        }
+
+        /// <summary>Test seam (see Client.UseForTests): the fields Load sets that packet handlers read, without loading anything.</summary>
+        internal void SetForTests(ClientVersion version, string versionText, UOFileManager fileManager, GameCursor cursor)
+        {
+            Version = version;
+            VersionText = versionText;
+            FileManager = fileManager;
+            GameCursor = cursor;
+        }
+
+        /// <summary>
+        /// Test seam: the renderer's asset front ends on the real loaders of <see cref="FileManager"/>, without a graphics device.
+        /// An asset the loaders have no pixels for is missing (no texture), as in a pack without it; one with pixels would need a device,
+        /// so the test passes the gump and art front ends it built and makes the sprites it needs resident (SetResidentForTests on each).
+        /// </summary>
+        internal void SetRendererForTests(Renderer.Gumps.Gump gumps, Renderer.Arts.Art arts = null)
+        {
+            Arts = arts ?? new Renderer.Arts.Art(FileManager.Arts, FileManager.Hues, null);
+            Gumps = gumps;
+            MultiMaps = new Renderer.MultiMaps.MultiMap(FileManager.MultiMaps, null);
+            Animations = new Renderer.Animations.Animations(FileManager.Animations, null);
+            FontGlyphAtlas = new Renderer.FontGlyphAtlas(FileManager.Fonts, null);
         }
 
         public unsafe void Load(GameController game)
@@ -92,17 +119,37 @@ namespace ClassicUO
             Animations = new Renderer.Animations.Animations(FileManager.Animations, game.GraphicsDevice);
             ClassicUO.Game.AnimAtlasLruSetup.Enable(Animations);
             Arts = new Renderer.Arts.Art(FileManager.Arts, FileManager.Hues, game.GraphicsDevice);
-            Gumps = new Renderer.Gumps.Gump(FileManager.Gumps, game.GraphicsDevice);
+#if CUO_DEVTOOLS
+            Uo.Buffers.PoolAudit.Log = static s => Log.Warn(s);
+#endif
+            Gumps = new Renderer.Gumps.Gump(FileManager.Gumps, game.GraphicsDevice, GumpDecodeBudgetEnabled());
+            var poolCaps = ClassicUO.Game.LargePoolCaps.Apply(GumpDecodeBudgetEnabled());
+            Log.Trace($"[bufpools] caps: general {poolCaps.GeneralBytes >> 20} MiB ({poolCaps.ScratchThreads} scratch threads), region {poolCaps.RegionCount} buffers / {poolCaps.RegionBytes >> 20} MiB, page {poolCaps.PageCount} chunks / {poolCaps.PageBytes >> 20} MiB");
             Texmaps = new Renderer.Texmaps.Texmap(FileManager.Texmaps, game.GraphicsDevice);
             Lights = new Renderer.Lights.Light(FileManager.Lights, game.GraphicsDevice);
             MultiMaps = new Renderer.MultiMaps.MultiMap(FileManager.MultiMaps, game.GraphicsDevice);
             Sounds = new Renderer.Sounds.Sound(FileManager.Sounds);
             FontGlyphAtlas = new Renderer.FontGlyphAtlas(FileManager.Fonts, game.GraphicsDevice);
+            ClassicUO.Game.AtlasLruSetup.Enable(this);
+            ClassicUO.Game.TextStringCache.Enable();
 
             LightColors.LoadLights();
 
             World = new World();
             GameCursor = new GameCursor(World, game.DpiScale);
+        }
+
+        // switch gump_decode_budget, read once at startup (the gump decoder is built with or without the budget)
+        internal static bool GumpDecodeBudgetEnabled()
+        {
+#if CUO_DEVTOOLS
+            switch (Environment.GetEnvironmentVariable("CUO_GUMP_DECODE_BUDGET"))
+            {
+                case "1": return true;
+                case "0": return false;
+            }
+#endif
+            return Settings.GlobalSettings.GumpDecodeBudget;
         }
 
         public void Unload()
@@ -201,7 +248,9 @@ namespace ClassicUO
             // loaded yet, and SDL is up (SDL_GetPreferredLocales also works before init).
             // The configured preference is kept apart for saving (Settings.ConfiguredLanguage).
             Settings.ApplyLanguage(Settings.GlobalSettings, FileManager.Clilocs.AvailableLanguages(), OsLanguage.Select);
+            ClassicUO.Game.SharedClilocSetup.Enable(FileManager);
             FileManager.Load(Settings.GlobalSettings.Language);
+            ClassicUO.Game.SharedClilocSetup.LogLoaded(FileManager);
             ClassicUO.Game.Map.Chunk.StaticTileData = FileManager.TileData.StaticData;
 
             StaticFilters.Load(FileManager.TileData);
@@ -215,16 +264,23 @@ namespace ClassicUO
     {
         public static GameController Game { get; private set; }
 
+        /// <summary>
+        /// Test seam: installs a GameController made by <see cref="GameController.CreateForTests"/> (no window, device or audio)
+        /// so packet handlers that reach Client.Game run in unit tests. Run never calls it.
+        /// </summary>
+        internal static void UseForTests(GameController game) => Game = game;
 
-        public static void Run(IPluginHost pluginHost)
+
+        public static void Run()
         {
             Debug.Assert(Game == null);
 
             Log.Trace("Running game...");
 
             Microsoft.Xna.Framework.FNALoggerEXT.LogError = GpuDeviceLost.OnFnaError;
+            Microsoft.Xna.Framework.FNALoggerEXT.LogInfo = FnaInfoLog.Info;
 
-            using (Game = new GameController(pluginHost))
+            using (Game = new GameController())
             {
                 // https://github.com/FNA-XNA/FNA/wiki/7:-FNA-Environment-Variables#fna_graphics_enable_highdpi
                 CUOEnviroment.IsHighDPI = Environment.GetEnvironmentVariable("FNA_GRAPHICS_ENABLE_HIGHDPI") == "1";

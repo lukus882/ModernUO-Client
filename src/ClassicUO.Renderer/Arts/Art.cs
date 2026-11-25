@@ -7,6 +7,7 @@ using SDL3;
 using System;
 using System.Buffers;
 using System.Diagnostics;
+using Uo.Buffers;
 
 namespace ClassicUO.Renderer.Arts
 {
@@ -20,11 +21,18 @@ namespace ClassicUO.Renderer.Arts
         private readonly HuesLoader _huesLoader;
 
         public Art(ArtLoader artLoader, HuesLoader huesLoader, GraphicsDevice device)
+            : this(artLoader, huesLoader, device, artLoader.Count)
+        {
+        }
+
+        /// <summary>Test seam: room for <paramref name="count"/> sprites whatever the loader holds (see <see cref="SetResidentForTests"/>).</summary>
+        internal Art(ArtLoader artLoader, HuesLoader huesLoader, GraphicsDevice device, int count)
         {
             _artLoader = artLoader;
             _huesLoader = huesLoader;
-            _atlas = new TextureAtlas(device, 4096, 4096, SurfaceFormat.Color);
-            _spriteInfos = new SpriteInfo[_artLoader.Count];
+            int page = TextureAtlas.PageSize(4096, 1024);
+            _atlas = new TextureAtlas(device, page, page, SurfaceFormat.Color);
+            _spriteInfos = new SpriteInfo[count];
             _realArtBounds = new Rectangle[_spriteInfos.Length];
             _picker = new PixelPicker(_spriteInfos.Length);
             _missing = new ulong[(_spriteInfos.Length + 63) >> 6];
@@ -51,7 +59,7 @@ namespace ClassicUO.Renderer.Arts
         /// <summary>Main-thread decodes and their time since start (never reset; for scripted measurements).</summary>
         public static int TotalSyncLoads;
         public static long TotalSyncTicks;
-        /// <summary>Sprites found missing from the pack and logged (once per id until <see cref="Reload"/>; never reset).</summary>
+        /// <summary>Sprites found missing from the pack and logged (once per id; never reset).</summary>
         public static int TotalMissingLogs;
 #if CUO_DEVTOOLS
         /// <summary>Lookups that took a finished worker decode instead of decoding again (FrameStats resets the frame count).</summary>
@@ -65,6 +73,9 @@ namespace ClassicUO.Renderer.Arts
         /// <summary>Worker decodes requested and not uploaded yet.</summary>
         public int PendingDecodes => _decoder.Pending;
 
+        /// <summary>Decodes finished on a worker and not uploaded yet (CUO_ASSET_WAKE_CHECK).</summary>
+        public int ReadyDecodes => _decoder.ReadyCount;
+
         /// <summary>Worker decodes uploaded so far: a caller waiting on requests only needs to look again when it changed.</summary>
         public int CompletedDecodes => _decoder.Completed;
 
@@ -76,6 +87,9 @@ namespace ClassicUO.Renderer.Arts
 
         /// <summary>As <see cref="RequestLand"/>, for static art <paramref name="idx"/>.</summary>
         public bool RequestArt(uint idx) => Request(idx + 0x4000);
+
+        /// <summary>Static art <paramref name="idx"/> has a worker decode queued or running (not uploaded yet).</summary>
+        public bool IsDecodePending(uint idx) => _decoder.IsRequested(idx + 0x4000);
 
         private bool Request(uint idx)
         {
@@ -234,7 +248,7 @@ namespace ClassicUO.Renderer.Arts
         }
 
         // Worker thread. Touches only the loader's sprite table (immutable after Load), the pack pages (thread-safe) and
-        // ArrayPool, plus the job; the atlas, the picker, the bounds and the sprite infos stay on the main thread.
+        // the buffer pools, plus the job; the atlas, the picker, the bounds and the sprite infos stay on the main thread.
         private bool DecodeOnWorker(FirstSightDecoder.Job job)
         {
             int count = _artLoader.PixelCount(job.Index);
@@ -244,7 +258,7 @@ namespace ClassicUO.Renderer.Arts
                 return false;
             }
 
-            job.Pixels = ArrayPool<uint>.Shared.Rent(count);
+            job.Pixels = BufferPool.RentShared<uint>(count);
             var artInfo = _artLoader.GetArt(job.Index, job.Pixels);
 
             if (artInfo.Pixels.IsEmpty)
@@ -283,6 +297,7 @@ namespace ClassicUO.Renderer.Arts
             var pixels = job.Pixels.AsSpan(0, job.Width * job.Height);
             spriteInfo.Texture = _atlas.AddSprite(pixels, job.Width, job.Height, out spriteInfo.UV);
             PackSpriteMap.Register(spriteInfo.Texture, spriteInfo.UV, idx);
+            _lru?.Uploaded(spriteInfo.Texture, idx, job.Width, job.Height);
 
             if (idx > 0x4000)
             {
@@ -292,21 +307,6 @@ namespace ClassicUO.Renderer.Arts
 
             FrameAsyncUploads++;
         }
-
-        public void Reload()
-        {
-            Array.Clear(_spriteInfos);
-            Array.Clear(_realArtBounds);
-            Array.Clear(_missing);
-            _picker.Clear();
-            Generation++;
-        }
-
-        /// <summary>
-        /// Bumped whenever sprites that were in the atlas may be gone again (<see cref="Reload"/>): a caller that remembered
-        /// "these sprites are ready" must look again.
-        /// </summary>
-        public int Generation { get; private set; }
 
         /// <summary>Scene teardown: drops finished worker decodes and returns their buffers (see FirstSightDecoder.Cancel).</summary>
         public void CancelPending()
@@ -322,6 +322,17 @@ namespace ClassicUO.Renderer.Arts
         /// leave the decode to their first draw or hit test.
         /// </summary>
         public bool TryGetArtSize(uint graphic, out int width, out int height) => TryGetSize(graphic + 0x4000, out width, out height);
+
+        /// <summary>
+        /// Test seam: static art <paramref name="graphic"/> as if it were in the atlas already, <paramref name="width"/> x
+        /// <paramref name="height"/> on <paramref name="texture"/> (a texture without a device). Size lookups and GetArt then find it without a decode.
+        /// </summary>
+        internal void SetResidentForTests(uint graphic, Texture2D texture, int width, int height)
+        {
+            ref var spriteInfo = ref _spriteInfos[graphic + 0x4000];
+            spriteInfo.Texture = texture;
+            spriteInfo.UV = new Rectangle(0, 0, width, height);
+        }
 
         private bool TryGetSize(uint idx, out int width, out int height)
         {
@@ -403,7 +414,7 @@ namespace ClassicUO.Renderer.Arts
                 }
 
                 // the untrimmed image only lives until the atlas upload: decode into a pooled buffer
-                var buffer = ArrayPool<uint>.Shared.Rent(Math.Max(1, _artLoader.PixelCount(idx)));
+                var buffer = BufferPool.Rent<uint>(Math.Max(1, _artLoader.PixelCount(idx)));
 
                 try
                 {
@@ -430,6 +441,7 @@ namespace ClassicUO.Renderer.Arts
                     );
 
                     PackSpriteMap.Register(spriteInfo.Texture, spriteInfo.UV, idx);
+                    _lru?.Uploaded(spriteInfo.Texture, idx, artInfo.Width, artInfo.Height);
 
                     if (idx > 0x4000)
                     {
@@ -444,7 +456,7 @@ namespace ClassicUO.Renderer.Arts
                 }
                 finally
                 {
-                    ArrayPool<uint>.Shared.Return(buffer);
+                    BufferPool.Return(buffer);
                     long syncTicks = Stopwatch.GetTimestamp() - syncStart;
                     FrameSyncTicks += syncTicks;
                     TotalSyncLoads++;
@@ -476,7 +488,7 @@ namespace ClassicUO.Renderer.Arts
             int srcHeight = artInfo.Height;
 
             // Make a copy of pixels to avoid modifying the original
-            var rentedBuffer = ArrayPool<uint>.Shared.Rent(artInfo.Pixels.Length);
+            var rentedBuffer = BufferPool.Rent<uint>(artInfo.Pixels.Length);
             try
             {
                 var pixelsCopy = rentedBuffer.AsSpan(0, artInfo.Pixels.Length);
@@ -568,7 +580,7 @@ namespace ClassicUO.Renderer.Arts
             }
             finally
             {
-                ArrayPool<uint>.Shared.Return(rentedBuffer);
+                BufferPool.Return(rentedBuffer);
             } 
         }
 
@@ -578,5 +590,43 @@ namespace ClassicUO.Renderer.Arts
                 : _realArtBounds[idx];
 
         public bool PixelCheck(uint idx, int x, int y) => _picker.Get(idx, x, y);
+
+        // ---- atlas_lru: the art atlas's page LRU (land and static art; picker masks and bounds stay) ----
+
+        private AtlasPageLru _lru;
+
+        public AtlasPageLru Lru => _lru;
+
+        public long AtlasPageBytes => _atlas.PageBytes;
+
+        /// <summary>atlas_lru on: call before the first sprite loads.</summary>
+        public void EnableLru(Animations.AtlasLruPolicy policy)
+        {
+            _atlas.TrackPages = true;
+            _lru = new AtlasPageLru("art", _atlas, _atlas.PageBytes, policy, DropPage);
+        }
+
+        /// <summary>Once per frame before anything is drawn (atlas_lru on): frees pages above the budget.</summary>
+        public void TickLru(long nowMs, bool unfocused) => _lru?.Tick(nowMs, unfocused);
+
+        // the entries on a page about to be freed load again on their next lookup (synchronously, or through a request)
+        private void DropPage(Texture2D page, System.Collections.Generic.List<uint> keys)
+        {
+            if (keys == null)
+            {
+                return;
+            }
+
+            foreach (uint idx in keys)
+            {
+                ref var spriteInfo = ref _spriteInfos[idx];
+
+                if (ReferenceEquals(spriteInfo.Texture, page))
+                {
+                    _lru.Forgot(idx, spriteInfo.UV.Width, spriteInfo.UV.Height);
+                    spriteInfo = default;
+                }
+            }
+        }
     }
 }

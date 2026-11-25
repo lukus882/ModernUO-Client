@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// CLEANUP(release): developer tooling (E11). Compiled only with CUO_DEVTOOLS; the -ecsdriver switch, WorldEcs's attach path
+// developer tooling (E11). Compiled only with CUO_DEVTOOLS; the -ecsdriver switch, WorldEcs's attach path
 // and CUOEnviroment.EcsDriverScript are guarded the same way.
 #if CUO_DEVTOOLS
 using System;
@@ -37,6 +37,13 @@ namespace ClassicUO.Game
         private uint _held;
         private uint _logoutAt;
         private bool _ownsMouse;
+        // target: a staff command's cursor can arrive after the script's fixed wait (a busy shard), so `target` retries
+        // until the cursor is up or TargetCursorWaitMs passes, instead of failing at once (bench2-000069: "[add Brazier"
+        // never placed)
+        internal const uint TargetCursorWaitMs = 5000;
+        internal const uint TargetCursorPollMs = 50;
+        private uint _targetWaitUntil;
+        private bool _retryLine;
 
         private EcsSessionDriver(string[] lines)
         {
@@ -45,6 +52,38 @@ namespace ClassicUO.Game
 
         // Tests: a driver over in-memory lines (no file, no world).
         internal static EcsSessionDriver FromLines(string[] lines) => new EcsSessionDriver(lines);
+
+        // Tests: the next line to run.
+        internal int ProgramCounter => _pc;
+
+        // true: the current line runs again after TargetCursorPollMs (no cursor yet, still within TargetCursorWaitMs)
+        internal bool RetryForTargetCursor(bool targeting, uint now)
+        {
+            if (targeting)
+            {
+                _targetWaitUntil = 0;
+
+                return false;
+            }
+
+            if (_targetWaitUntil == 0)
+            {
+                _targetWaitUntil = now + TargetCursorWaitMs;
+            }
+
+            if (now < _targetWaitUntil)
+            {
+                _pc--;
+                _retryLine = true;
+                _waitUntil = now + TargetCursorPollMs;
+
+                return true;
+            }
+
+            _targetWaitUntil = 0;
+
+            return false;
+        }
 
         // The script's `mouse` override is the driver's: set only by `mouse`, released when the script ends (EOF, quit,
         // logout), when the driver gump goes away or the world leaves the game (disconnect), and if a line throws, so a
@@ -139,6 +178,24 @@ namespace ClassicUO.Game
             RunScript(world, player);
         }
 
+        /// <summary>event_loop_idle_wait: the script's next step (a wait's end), or every Update while it walks or shoots.</summary>
+        internal void NoteLoopDue()
+        {
+            if (_logoutAt != 0)
+            {
+                ClassicUO.Loop.LoopDue.At((long)_logoutAt - 1, ClassicUO.Loop.LoopDueSource.Driver);
+            }
+            else if (_shotPending || _walkLeft > 0)
+            {
+                ClassicUO.Loop.LoopDue.Now(ClassicUO.Loop.LoopDueSource.Driver);
+            }
+            else if (_pc < _lines.Length)
+            {
+                // Update runs the script once Time.Ticks reaches _waitUntil
+                ClassicUO.Loop.LoopDue.At((long)_waitUntil - 1, ClassicUO.Loop.LoopDueSource.Driver);
+            }
+        }
+
         // The lambda lives here, not in Update: a closure over Update's parameters is allocated at Update's entry,
         // which put 32 B on every frame's FrameStats alloc/frame even while the script was waiting.
         private void RunScript(World world, PlayerMobile player)
@@ -160,9 +217,14 @@ namespace ClassicUO.Game
                         continue;
                     }
 
-                    Log.Info($"[ECS] driver> {line}");
+                    if (!_retryLine)
+                    {
+                        Log.Info($"[ECS] driver> {line}");
+                    }
 
-                    // present_on_change_anim_due: a script line stands in for input (it opens and closes gumps, spawns and
+                    _retryLine = false;
+
+                    // present on change: a script line stands in for input (it opens and closes gumps, spawns and
                     // clears effects, moves the cursor), so the frame after it is drawn like the frame after an input event
                     ClassicUO.Loop.VisualDue.Now(ClassicUO.Loop.VisualSource.Driver);
 
@@ -213,6 +275,8 @@ namespace ClassicUO.Game
             string arg = sp < 0 ? string.Empty : line.Substring(sp + 1).Trim();
             string[] args = arg.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (ExecuteUiDirty(world, cmd, args)) return true;
+            if (ExecuteGeometry(cmd, args)) return true;
+            if (ExecuteSetting(cmd, args)) return true;
             Item backpack = player.FindItemByLayer(Layer.Backpack);
 
             switch (cmd)
@@ -314,7 +378,7 @@ namespace ClassicUO.Game
                                 string ecsOff = me.HasComponent<ClassicUO.Ecs.AnimationState>() ? me.GetComponent<ClassicUO.Ecs.AnimationState>().MountOffsetY.ToString() : "-";
                                 rider = $", mount item 0x{mi.Graphic:X4} body {mb} table {AnimationRules.MountOffsetY(mi.Graphic)} shift {seat.Value}{(seat.Absolute ? " absolute" : "")} rider offset {AnimationRules.MountOffsetY(mi.Graphic, seat)} (ecs {ecsOff})";
                             }
-                            Log.Info($"[ECS] mount 0x{mm.Serial:X8} body 0x{mm.Graphic:X4}: mobile {mm.IsMounted}, ecs {me.GetComponent<ClassicUO.Ecs.EquipmentSlots>().Mounted} (rebuilt lazily), war {mm.InWarMode}, noto {mm.NotorietyFlag}, flags {mm.Flags}{rider}");
+                            Log.Info($"[ECS] mount 0x{mm.Serial:X8} body 0x{mm.Graphic:X4}: mobile {mm.IsMounted}, ecs {me.GetComponent<ClassicUO.Ecs.EquipmentSlots>().Mounted} (rebuilt lazily), war {mm.InWarMode}, noto {mm.NotorietyFlag}, flags {mm.Flags}{rider}{DrawState(mm)}");
                         }
                     }
 
@@ -400,9 +464,14 @@ namespace ClassicUO.Game
 
                 // answers a pending target cursor (e.g. after a staff command): self | ground <dx> <dy> | worn <layer>
                 case "target":
+                    if (RetryForTargetCursor(world.TargetManager.IsTargeting, Time.Ticks))
+                    {
+                        return true;
+                    }
+
                     if (!world.TargetManager.IsTargeting)
                     {
-                        Log.Warn("[ECS] driver: no target cursor");
+                        Log.Warn($"[ECS] driver: no target cursor after {TargetCursorWaitMs} ms");
 
                         return true;
                     }
@@ -659,14 +728,6 @@ namespace ClassicUO.Game
                     if (Diagnostics.On) Diagnostics.Mark(string.Join(' ', args));
                     return false;
 
-                case "renderreuse" when args.Length > 0:
-                    Settings.GlobalSettings.RenderViewReuse = args[0] == "on";
-                    return false;
-
-                case "uploadskip" when args.Length > 0:
-                    Settings.GlobalSettings.UploadSkipUnchanged = args[0] == "on";
-                    return false;
-
                 // light <hex level>|off: the profile's custom light level, as DevBench's light: entry (night = lights drawn)
                 case "light" when args.Length > 0 && ProfileManager.CurrentProfile is { } lightProfile:
                     lightProfile.UseCustomLightLevel = args[0] != "off";
@@ -737,7 +798,7 @@ namespace ClassicUO.Game
                     return false;
 
                 // roofs on|off: the profile's draw roofs, applied as the macro does (off: roofs over the player are hidden);
-                // cot on|off [radius]: the circle of transparency (clip-5's translucent shots with depth_model)
+                // cot on|off [radius] [gradient|full]: the circle of transparency (clip-5's translucent shots with depth_model)
                 case "roofs" when args.Length > 0 && ProfileManager.CurrentProfile is { } roofProfile:
                     roofProfile.DrawRoofs = args[0] == "on";
                     Client.Game.GetScene<GameScene>()?.UpdateMaxDrawZ(true);
@@ -753,9 +814,33 @@ namespace ClassicUO.Game
                         cotProfile.CircleOfTransparencyRadius = Convert.ToInt32(args[1]);
                     }
 
-                    Log.Info($"[ECS] driver: circle of transparency {cotProfile.UseCircleOfTransparency} radius {cotProfile.CircleOfTransparencyRadius}");
+                    // light_alpha_fade scenes: "gradient" is the original client's circle (type 1, CPU alpha), "full" the shader's (0)
+                    if (args.Length > 2)
+                    {
+                        cotProfile.CircleOfTransparencyType = args[2] == "gradient" ? 1 : 0;
+                    }
+
+                    Log.Info($"[ECS] driver: circle of transparency {cotProfile.UseCircleOfTransparency} radius {cotProfile.CircleOfTransparencyRadius} " +
+                             $"type {cotProfile.CircleOfTransparencyType}");
 
                     return false;
+
+                // fading on|off: the profile's object fading (statics in front of the player fade)
+                case "fading" when args.Length > 0 && ProfileManager.CurrentProfile is { } fadeProfile:
+                    fadeProfile.UseObjectsFading = args[0] == "on";
+                    Log.Info($"[ECS] driver: object fading {fadeProfile.UseObjectsFading}");
+
+                    return false;
+
+#if CUO_DEVTOOLS
+                // burst <name> <frames>: raw world + screen dumps of the next <frames> drawn frames (FrameBurst); the script
+                // goes on at once, so the lines after it (a turn) land inside the burst
+                case "burst" when args.Length > 1 && Environment.GetEnvironmentVariable("CUO_BENCH_SHOTS") is { Length: > 0 } burstDir:
+                    Directory.CreateDirectory(burstDir);
+                    FrameBurst.Request(Path.Combine(burstDir, args[0]), int.Parse(args[1]));
+
+                    return true;
+#endif
 
                 // aura <0-3>: the profile's aura under feet (3 = always; E12 checks that the probe pass doesn't draw them)
                 case "aura" when args.Length > 0 && ProfileManager.CurrentProfile is { } auraProfile:
@@ -924,7 +1009,7 @@ namespace ClassicUO.Game
 
                     return true;
 
-                // open status|skills|buffs|combatbook|worldmap: the player-stat gumps, which read World.PlayerState (player-state gate)
+                // open status|skills|buffs|combatbook|worldmap|journal|minimap|infobar|counter|netstats: the player-stat gumps, which read World.PlayerState (player-state gate)
                 case "open" when args.Length > 0:
                     switch (args[0])
                     {
@@ -940,6 +1025,30 @@ namespace ClassicUO.Game
                         case "combatbook": GameActions.OpenAbilitiesBook(world); break;
                         // perf-14: the world map builds its image on a task with the race read on the game thread
                         case "worldmap": GameActions.OpenWorldMap(world); break;
+                        // the always-drawn HUD gumps (alloc-gump-2's per-frame allocation scenes)
+                        case "journal": GameActions.OpenJournal(world); break;
+                        case "minimap": GameActions.OpenMiniMap(world); break;
+                        case "infobar":
+                            if (UIManager.GetGump<InfoBarGump>() == null)
+                            {
+                                UIManager.Add(new InfoBarGump(world) { X = 100, Y = 400 });
+                            }
+
+                            break;
+                        case "counter":
+                            if (UIManager.GetGump<CounterBarGump>() == null)
+                            {
+                                UIManager.Add(new CounterBarGump(world, 200, 300, ProfileManager.CurrentProfile.CounterBarCellSize));
+                            }
+
+                            break;
+                        case "netstats":
+                            if (UIManager.GetGump<NetworkStatsGump>() == null)
+                            {
+                                UIManager.Add(new NetworkStatsGump(world, 100, 100));
+                            }
+
+                            break;
                     }
 
                     Log.Info($"[ECS] ui open {args[0]}");
@@ -989,6 +1098,76 @@ namespace ClassicUO.Game
 
                     return false;
 
+                // lightocclusion on|off: light_occlusion (LightOcclusion; CUO_LIGHT_OCCLUSION overrides it)
+                case "lightocclusion" when args.Length > 0:
+                    Settings.GlobalSettings.LightOcclusion = args[0] == "on";
+                    Log.Info($"[ECS] driver: light_occlusion {Settings.GlobalSettings.LightOcclusion} (effective {LightOcclusion.Enabled})");
+
+                    return false;
+
+                // lightalphafade on|off: light_alpha_fade (LightAlphaFade; CUO_LIGHT_ALPHA_FADE overrides it)
+                case "lightalphafade" when args.Length > 0:
+                    Settings.GlobalSettings.LightAlphaFade = args[0] == "on";
+                    Log.Info($"[ECS] driver: light_alpha_fade {Settings.GlobalSettings.LightAlphaFade} (effective {LightAlphaFade.Enabled})");
+
+                    return false;
+
+                // lightrange on|off [tiles] [budget]: light_range, light_range_tiles (0 auto), light_budget (LightRange;
+                // CUO_LIGHT_RANGE overrides the switch)
+                case "lightrange" when args.Length > 0:
+                    Settings.GlobalSettings.LightRange = args[0] == "on";
+
+                    if (args.Length > 1 && int.TryParse(args[1], out int rangeTiles))
+                    {
+                        Settings.GlobalSettings.LightRangeTiles = rangeTiles;
+                    }
+
+                    if (args.Length > 2 && int.TryParse(args[2], out int budget))
+                    {
+                        Settings.GlobalSettings.LightBudget = budget;
+                    }
+
+                    Log.Info($"[ECS] driver: light_range {Settings.GlobalSettings.LightRange} (effective {LightRange.Enabled}), " +
+                             $"tiles {Settings.GlobalSettings.LightRangeTiles}, budget {Settings.GlobalSettings.LightBudget}");
+
+                    return false;
+
+                // lightbatch on|off: light_batch (LightBatch; CUO_LIGHT_BATCH overrides it)
+                case "lightbatch" when args.Length > 0:
+                    Settings.GlobalSettings.LightBatch = args[0] == "on";
+                    Log.Info($"[ECS] driver: light_batch {Settings.GlobalSettings.LightBatch} (effective {LightBatch.Enabled})");
+
+                    return false;
+
+                // shadows on|off: the profile's mobile shadows (mobile_wall_order round 2: a capture without them isolates the
+                // shadow's pixels)
+                case "shadows" when args.Length > 0 && ProfileManager.CurrentProfile is { } shadowProfile:
+                    shadowProfile.ShadowsEnabled = args[0] == "on";
+                    Log.Info($"[ECS] driver: shadows {shadowProfile.ShadowsEnabled}");
+
+                    return false;
+
+                // mobilewall on|off: mobile_wall_order (MobileWallOrder; CUO_MOBILE_WALL_ORDER overrides it)
+                case "mobilewall" when args.Length > 0:
+                    Settings.GlobalSettings.MobileWallOrder = args[0] == "on";
+                    Log.Info($"[ECS] driver: mobile_wall_order {Settings.GlobalSettings.MobileWallOrder} (effective {MobileWallOrder.On})");
+
+                    return false;
+
+                // mobilestrip on|off: mobile_strip_order (MobileStripOrder; CUO_MOBILE_STRIP_ORDER overrides it)
+                case "mobilestrip" when args.Length > 0:
+                    Settings.GlobalSettings.MobileStripOrder = args[0] == "on";
+                    Log.Info($"[ECS] driver: mobile_strip_order {Settings.GlobalSettings.MobileStripOrder} (effective {MobileStripOrder.On})");
+
+                    return false;
+
+                // wetdepth on|off: wet_surface_depth (WetSurfaceDepth; CUO_WET_SURFACE_DEPTH overrides it)
+                case "wetdepth" when args.Length > 0:
+                    Settings.GlobalSettings.WetSurfaceDepth = args[0] == "on";
+                    Log.Info($"[ECS] driver: wet_surface_depth {Settings.GlobalSettings.WetSurfaceDepth} (effective {WetSurfaceDepth.On})");
+
+                    return false;
+
                 // renderer gpu|legacy: switches the world renderer for this session (T3a's shots of Legacy's MobileView)
                 case "renderer" when args.Length > 0:
                 {
@@ -998,21 +1177,77 @@ namespace ClassicUO.Game
                     return true;
                 }
 
-                // itemcache on|off: the Gpu world prepare's ground-item cache (gpu_prepare_item_cache)
-                case "itemcache" when args.Length > 0:
-                    Settings.GlobalSettings.GpuPrepareItemCache = args[0] == "on";
-                    Log.Info($"[ECS] driver: item cache {args[0]}");
-
-                    return true;
-
-                // itemmixed on|off: the item cache's mixed tiles (gpu_prepare_item_cache_mixed, E7)
-                case "itemmixed" when args.Length > 0:
-                    Settings.GlobalSettings.GpuPrepareItemCacheMixed = args[0] == "on";
-                    Log.Info($"[ECS] driver: item cache mixed tiles {args[0]}");
-
-                    return true;
-
 #if CUO_DEVTOOLS
+                // lightframes N: the light pass probe for the next N drawn frames (LightFrameLog, DevBench's lightframes:)
+                case "lightframes" when args.Length > 0 && int.TryParse(args[0], out int lightFrames):
+                    Scenes.LightFrameLog.Start(lightFrames);
+
+                    return false;
+
+                // lightdiag <frames>: LightSlotDiag (what fills the light list, per frame)
+                case "lightdiag" when args.Length > 0 && int.TryParse(args[0], out int diagFrames):
+                    Scenes.LightSlotDiag.Start(diagFrames);
+
+                    return false;
+
+                // winsize <w>x<h>: the window's client area, with the game viewport filling it (as CUO_BENCH_SIZE)
+                case "winsize" when args.Length > 0 && args[0].Split('x') is { Length: 2 } wh && int.TryParse(wh[0], out int winW) && int.TryParse(wh[1], out int winH):
+                {
+                    if (Client.Game.IsWindowMaximized())
+                    {
+                        Client.Game.RestoreWindow();
+                    }
+
+                    Client.Game.SetWindowSize(winW, winH);
+
+                    if (ProfileManager.CurrentProfile is { } sizeProfile)
+                    {
+                        sizeProfile.GameWindowFullSize = true;
+                    }
+
+                    if (UIManager.GetGump<WorldViewportGump>() is { } sizeVp)
+                    {
+                        sizeVp.ResizeGameWindow(new Microsoft.Xna.Framework.Point(Client.Game.Window.ClientBounds.Width, Client.Game.Window.ClientBounds.Height));
+                        sizeVp.SetGameWindowPosition(new Microsoft.Xna.Framework.Point(-5, -5));
+                    }
+
+                    Log.Info($"[ECS] driver: winsize {args[0]}, window {Client.Game.Window.ClientBounds.Width}x{Client.Game.Window.ClientBounds.Height}");
+
+                    return true;
+                }
+
+                // altlights on|off, coloredlights on|off: the profile's light options (DevBench's altlights:)
+                case "altlights" when args.Length > 0 && ProfileManager.CurrentProfile is { } altProfile:
+                    altProfile.UseAlternativeLights = args[0] == "on";
+                    Log.Info($"[ECS] driver: alternative lights {args[0]}");
+
+                    return false;
+
+                // fullsize on|off: the profile's "always use fullsize game window", as the options gump applies it
+                case "fullsize" when args.Length > 0 && ProfileManager.CurrentProfile is { } fullProfile:
+                {
+                    bool full = args[0] == "on";
+
+                    if (UIManager.GetGump<WorldViewportGump>() is { } vp)
+                    {
+                        vp.ResizeGameWindow(full ? new Microsoft.Xna.Framework.Point(Client.Game.Window.ClientBounds.Width, Client.Game.Window.ClientBounds.Height)
+                            : new Microsoft.Xna.Framework.Point(600, 480));
+                        vp.SetGameWindowPosition(full ? new Microsoft.Xna.Framework.Point(-5, -5) : new Microsoft.Xna.Framework.Point(20, 20));
+                        fullProfile.GameWindowPosition = vp.Location;
+                    }
+
+                    fullProfile.GameWindowFullSize = full;
+                    Log.Info($"[ECS] driver: fullsize {args[0]}, window {Client.Game.Window.ClientBounds.Width}x{Client.Game.Window.ClientBounds.Height}");
+
+                    return true;
+                }
+
+                case "coloredlights" when args.Length > 0 && ProfileManager.CurrentProfile is { } colProfile:
+                    colProfile.UseColoredLights = args[0] == "on";
+                    Log.Info($"[ECS] driver: colored lights {args[0]}");
+
+                    return false;
+
                 // fx N graphic [blend [radius [z [f|m|l|e]]]]: N client-side effects round the player (BenchEffects; e: on mobiles and items), fx 0 removes them all
                 case "fx" when args.Length > 0:
                     BenchEffects.Spawn(world, "effects:" + string.Join(":", args));
@@ -1034,17 +1269,10 @@ namespace ClassicUO.Game
 
                     return true;
 
-                // fps <n>: the frame cap (the driver starts uncapped with -fps 0); eventloop on|off: the event_loop setting (an
-                // env CUO_EVENT_LOOP still wins). Both for the evloop-1 counts jobs, which compare the loops in one session.
+                // fps <n>: the frame cap (the driver starts uncapped with -fps 0)
                 case "fps" when args.Length > 0 && int.TryParse(args[0], out int fpsCap):
                     Client.Game.SetRefreshRate(fpsCap);
                     Log.Info($"[ECS] driver: fps cap {fpsCap}");
-
-                    return true;
-
-                case "eventloop" when args.Length > 0:
-                    Settings.GlobalSettings.EventLoop = args[0] == "on";
-                    Log.Info($"[ECS] driver: event_loop {args[0]}");
 
                     return true;
 
@@ -1054,30 +1282,30 @@ namespace ClassicUO.Game
 
                     return true;
 
-                // idleredraw <ms>: event_loop_idle_redraw_ms (0 = the display interval)
-                case "idleredraw" when args.Length > 0 && int.TryParse(args[0], out int idleMs):
-                    Settings.GlobalSettings.EventLoopIdleRedrawMs = idleMs;
-                    Log.Info($"[ECS] driver: event_loop_idle_redraw_ms {idleMs}");
-
-                    return true;
-
-                // presentchange on|off: present_on_change (evloop-2 counts jobs compare it with the grid in one session)
-                case "presentchange" when args.Length > 0:
-                    Settings.GlobalSettings.PresentOnChange = args[0] == "on";
-                    Log.Info($"[ECS] driver: present_on_change {args[0]}");
-
-                    return true;
-
-                // animdue on|off: present_on_change_anim_due (evloop-4 counts jobs compare it with the idle redraw in one session)
-                case "animdue" when args.Length > 0:
-                    Settings.GlobalSettings.PresentOnChangeAnimDue = args[0] == "on";
-                    Log.Info($"[ECS] driver: present_on_change_anim_due {args[0]}");
-
-                    return true;
-
                 case "vsync" when args.Length > 0:
                     Client.Game.SetVSync(args[0] == "on");
-                    Log.Info($"[ECS] driver: vsync {args[0]}");
+                    Log.Info($"[ECS] driver: vsync {args[0]}, present mode {Client.Game.PresentMode}");
+
+                    return true;
+
+                // vsyncpresent on|off: vsync_present_on_change (present on change with vsync on)
+                case "vsyncpresent" when args.Length > 0:
+                    Settings.GlobalSettings.VsyncPresentOnChange = args[0] == "on";
+                    Log.Info($"[ECS] driver: vsync_present_on_change {args[0]}");
+
+                    return true;
+
+                // vsyncmailbox on|off: vsync_mailbox (vsync on presents in mailbox mode where supported)
+                case "vsyncmailbox" when args.Length > 0:
+                    Client.Game.SetVsyncMailbox(args[0] == "on");
+                    Log.Info($"[ECS] driver: vsync_mailbox {args[0]}, present mode {Client.Game.PresentMode}");
+
+                    return true;
+
+                // loopidle on|off: event_loop_idle_wait (the idle wait runs to the next known deadline)
+                case "loopidle" when args.Length > 0:
+                    Settings.GlobalSettings.EventLoopIdleWait = args[0] == "on";
+                    Log.Info($"[ECS] driver: event_loop_idle_wait {args[0]}");
 
                     return true;
 
@@ -1091,13 +1319,6 @@ namespace ClassicUO.Game
                 case "minimized" when args.Length > 0:
                     GameController.DevForceMinimized = args[0] == "on";
                     Log.Info($"[ECS] driver: simulated minimized window {args[0]} (skip_draw_when_minimized={Settings.GlobalSettings.SkipDrawWhenMinimized})");
-
-                    return true;
-
-                // fxserve on|off: the item cache serves tiles holding effects (gpu_prepare_item_cache_effects, E6)
-                case "fxserve" when args.Length > 0:
-                    Settings.GlobalSettings.GpuPrepareItemCacheEffects = args[0] == "on";
-                    Log.Info($"[ECS] driver: item cache serves effect tiles {args[0]}");
 
                     return true;
 #endif
@@ -1185,13 +1406,6 @@ namespace ClassicUO.Game
                     return true;
                 }
 
-                // w5 on|off: the W5 shortcut that still has a switch (text_skip_expired)
-                case "w5" when args.Length > 0:
-                    Settings.GlobalSettings.TextSkipExpired = args[0] == "on";
-                    Log.Info($"[ECS] driver: W5 shortcuts {args[0]}");
-
-                    return true;
-
                 // T9: switches whose off path is deleted; older session scripts still name them, so they are accepted and ignored
                 case "mobcache":
                 case "pushinputs":
@@ -1199,6 +1413,16 @@ namespace ClassicUO.Game
                 case "readequipment":
                 case "layerrules":
                     Log.Info($"[ECS] driver: '{cmd}' has no off path any more (T9), ignored");
+
+                    return false;
+
+                // the Gpu prepare's ground-item cache switches and W5's text skip, retired with their off paths; older session
+                // scripts (tools/ecs-parity) still name them, so they are accepted and ignored
+                case "itemcache":
+                case "itemmixed":
+                case "fxserve":
+                case "w5":
+                    Log.Info($"[ECS] driver: '{cmd}' has no off path any more, ignored");
 
                     return false;
 
@@ -1401,6 +1625,17 @@ namespace ClassicUO.Game
                 _driver.ReleaseMouse();
                 base.Dispose();
             }
+        }
+
+        // mount-fix: the mobile's last draw (the probe runs in Update, so it describes the frame drawn before it): alpha,
+        // and the draw verdict (needs CUO_LOOK_PREFETCH_CHECK=1): complete, held (previous look),
+        // incomplete (a layer drawn as nothing or partial), or not drawn that frame
+        private static string DrawState(Mobile m)
+        {
+            MobileFrameCache c = m.FrameCache;
+            string verdict = c == null || c.CheckDrawSeq != LookPrefetch.DrawSeq ? "not_drawn" : c.CheckDrawHeld ? "held" : c.CheckDrawComplete ? "complete" : "incomplete";
+
+            return $", alpha {m.AlphaHue} last_draw {verdict} seq {LookPrefetch.DrawSeq}";
         }
 
         private static uint FindWorn(PlayerMobile player)

@@ -14,7 +14,6 @@ namespace ClassicUO
     {
         Pump,
         Packets,
-        PluginTick,
         SceneUpdate,
         WorldMobiles,
         WorldItems,
@@ -56,7 +55,6 @@ namespace ClassicUO
         UiDraw,
         Cursor,
         Composite,
-        PluginDraw,
         DrawOther,
         Draw,
         BatcherGpuCalls,
@@ -165,6 +163,8 @@ namespace ClassicUO
         UiDrawCalls,
         UiCached,
         UiUntouched,
+        // ui_border_bake: back-buffer pixels baked into the border this frame (0: copied as it was)
+        UiBorderBakePx,
         // E6: effects in the world's effects list this frame
         Effects,
         // L1 network drain: bytes the socket had ready when the frame drained it, raw bytes read, 4 KB slices read, packets dispatched
@@ -198,6 +198,78 @@ namespace ClassicUO
         GlyphQuadsReused,
         GlyphQuads,
         PrepareRuns,
+        // text-walk (CUO_DEVTOOLS only): the world text list as TextRenderer.Draw walks it: nodes, live ones (unexpired, with
+        // content), expired ones, ones with no content (destroyed or empty text), ones drawn, and nodes the forward walks
+        // (Update, ProcessWorldText(true), Draw) visited in the frame
+        TextNodes,
+        TextLive,
+        TextExpired,
+        TextNoContent,
+        TextDrawn,
+        TextFwdNodes,
+        // of the expired ones: owned by a mobile, by an item, by anything else (static, land, none)
+        TextExpMobile,
+        TextExpItem,
+        TextExpOther,
+        // ui-walks: controls visited per frame by UIManager.Update (Control.Update), the keyboard-focus search, the hit test and the draw traversal
+        UiUpdateVisits,
+        UiKeyboardVisits,
+        UiHitVisits,
+        UiDrawVisits,
+        // light_occlusion: lights drawn masked, their occluder sprites, the light pass's batcher flushes and draw calls, and the
+        // time the occluder search and the masked draws took (us)
+        LightsMasked,
+        LightOccluders,
+        LightFlushes,
+        LightDrawCalls,
+        LightSearchUs,
+        LightMaskUs,
+        // light_occlusion_cache: searches served from cached occluder candidates, and searches that rebuilt an entry
+        LoCacheHits,
+        LoCacheMisses,
+        // light_occlusion_bake: masked glows baked into the atlas this pass, and glows drawn from it
+        LoBakes,
+        LoBakeDraws,
+        // light_occlusion_bake: bakes of glows baked before (key changed or atlas started over), this pass and over the last second
+        LoRebakes,
+        LoRebakesPerSecond,
+        // mobile_wall_order (CUO_DEVTOOLS only): full scans, tiles and objects they walked, scans served from a mobile's scan
+        // cache, scans that found no cap-relevant tile around the mobile (the shared empty scan)
+        MwoScans,
+        MwoTiles,
+        MwoObjects,
+        MwoCacheHits,
+        MwoEmpty,
+        // MobileFrameCache: selections reused and run, Gpu instance recordings and Legacy recordings made this frame
+        MobSelectHits,
+        MobSelectMisses,
+        MobEmitMisses,
+        MobLegacyMisses,
+        // bytes the session timeline's own work allocated this frame (formatting a window's slow-frame dump); left out of alloc_bytes and alloc_per_frame
+        StatsSelfAlloc,
+        // drains this frame that stopped at a cap with data still queued on the socket: by the byte cap, the packet cap, the time
+        // cap, and the bytes waiting after it (how often a busy scene chunks packet processing)
+        NetCapBytes,
+        NetCapPackets,
+        NetCapTime,
+        NetCapWaiting,
+        // vm-legacy (view_margin, Legacy walk): chunk-mesh sprites with their anchor in the margin, those of them whose quad
+        // misses the view (left out under view_margin_cull), and render-list entries with their anchor in the margin
+        VmMarginMesh,
+        VmMarginCulled,
+        VmMarginList,
+        // vm-walk (view_margin_walk, both renderers): margin tiles of the walk's mask left out (or that would be, switch off, with CUO_VIEW_MARGIN_WHATIF=1),
+        // margin objects of walked tiles left out by their box
+        VmRingTilesSkipped,
+        VmRingObjectsSkipped,
+        // vm-body (view_margin_body): mobiles of the walk left out by their body's reach (or that would be, switch off, with CUO_VIEW_MARGIN_WHATIF=1)
+        VmBodyMobilesSkipped,
+        // zband (per-chunk Z band): chunks given chunk-level work by the fill, tiles in the walk's and the hidden pass's bands,
+        // and walked objects culled by their anchor's y
+        FillChunks,
+        WalkBandTiles,
+        HiddenBandTiles,
+        CullY,
         Count
     }
 
@@ -213,7 +285,7 @@ namespace ClassicUO
 
         // CUO_FRAMESTATS_ALLOC=1 also brackets every Begin/End phase with the main thread's allocated bytes and reports each
         // phase's average B/frame ("alloc_phases"), to find a steady per-frame allocation without a trace (a NativeAOT
-        // build has no EventPipe AllocationTick). Nested phases count in their parents too. CLEANUP(release): dev builds only.
+        // build has no EventPipe AllocationTick). Nested phases count in their parents too. Dev builds only.
 #if CUO_DEVTOOLS
         public static readonly bool AllocPhases = On && Environment.GetEnvironmentVariable("CUO_FRAMESTATS_ALLOC") == "1";
 #else
@@ -226,25 +298,25 @@ namespace ClassicUO
 
         private static readonly string[] _phaseNames =
         {
-            "event pump", "ParsePackets", "Plugin.Tick", "GameScene.Update", "  world: mobiles", "  world: items",
+            "event pump", "ParsePackets", "GameScene.Update", "  world: mobiles", "  world: items",
             "  world: effects+text", "  world: Ecs.Update", "  scene update rest", "UIManager.Update", "update other", "Update total",
             "draw setup", "lights", "world prepare", "  prep: setup", "  prep: tile walk", "  prep: gpu skip masks", "  prep: gpu hidden collect",
             "  prep: foliage+finish", "  prep: text entities", "  prep: capture multis", "  prep: capture statics",
             "  prep: capture items", "  prep: capture mobiles", "  prep: capture other", "  prep: item cache", "  prep: capture cached", "  prep: rest", "    walk: baked land",
             "    walk: baked statics", "    walk: unmeshed", "    walk: items/mob/fx", "    walk: screen pos", "    walk: picking",
             "    walk: override/mesh", "    walk: lights", "    walk: foliage check", "  (bare list walk)", "world draw", "scene DrawUI", "UIManager.Draw", "cursor", "RT composite",
-            "plugin draw", "draw other", "Draw total", "  batcher FNA calls", "Present", "frame",
+            "draw other", "Draw total", "  batcher FNA calls", "Present", "frame",
             "  UI tree walk", "  UI batcher FNA", "UI pass total", "  world draw: effects", "UI cache record", "UI cache compare"
         };
 
         private static readonly string[] _phaseKeys =
         {
-            "pump", "packets", "plugin", "scene_update", "world_mobiles", "world_items", "world_fx_text", "world_ecs", "scene_rest",
+            "pump", "packets", "scene_update", "world_mobiles", "world_items", "world_fx_text", "world_ecs", "scene_rest",
             "ui_update", "update_other", "update", "draw_setup", "lights", "world_prepare", "prep_setup", "prep_walk", "prep_gpu_masks", "prep_hidden",
             "prep_foliage_finish", "prep_text", "prep_cap_multi", "prep_cap_static", "prep_cap_item", "prep_cap_mobile", "prep_cap_other",
             "prep_item_cache", "prep_cap_cached", "prep_rest", "walk_land", "walk_static", "walk_unmeshed", "walk_dynamic", "walk_pos", "walk_pick", "walk_override", "walk_light",
             "walk_foliage", "bare_walk", "world_draw", "scene_draw_ui", "ui_draw",
-            "cursor", "composite", "plugin_draw", "draw_other", "draw", "batcher_fna", "present", "frame",
+            "cursor", "composite", "draw_other", "draw", "batcher_fna", "present", "frame",
             "ui_traverse", "ui_fna", "ui_pass", "draw_fx", "ui_cache_record", "ui_cache_compare"
         };
 
@@ -256,12 +328,22 @@ namespace ClassicUO
             "chunk_loads", "chunk_load_us", "chunk_alloc", "chunk_gc", "chunk_gc_us", "chunk_reused", "chunk_retired", "chunk_mesh_alloc", "chunk_new", "chunk_mesh_us", "chunk_queue", "region_wait_us", "region_sync", "region_prefetch",
             "art_sync", "art_sync_us", "art_async", "art_upload_us", "art_pending", "art_obj", "art_take",
             "gump_sync", "gump_sync_us", "gump_async", "gump_upload_us", "gump_pending",
-            "ui_flushes", "ui_draw_calls", "ui_cached", "ui_untouched", "effects",
+            "ui_flushes", "ui_draw_calls", "ui_cached", "ui_untouched", "ui_border_bake_px", "effects",
             "net_avail", "net_bytes", "net_slices", "net_packets",
             "decode_inflight_kb", "decode_waiting", "find_by_layer", "worn_checks",
             "child_layer_scans", "child_layer_gets", "loop_ticks", "loop_waits",
             "fill_list_full_runs", "fill_list_reuse_hits", "gumps_walked", "gumps_replayed", "ui_vertices_generated",
-            "fna_upload_calls", "fna_upload_bytes", "glyph_quads_built", "glyph_quads_reused", "glyph_quads", "prepare_runs" };
+            "fna_upload_calls", "fna_upload_bytes", "glyph_quads_built", "glyph_quads_reused", "glyph_quads", "prepare_runs",
+            "text_nodes", "text_live", "text_expired", "text_nocontent", "text_drawn", "text_fwd_nodes",
+            "text_exp_mobile", "text_exp_item", "text_exp_other",
+            "ui_update_visits", "ui_keyboard_visits", "ui_hit_visits", "ui_draw_visits",
+            "lights_masked", "light_occluders", "light_flushes", "light_draw_calls", "light_search_us", "light_mask_us",
+            "lo_cache_hits", "lo_cache_misses", "lo_bakes", "lo_bake_draws", "lo_rebakes", "lo_rebakes_s",
+            "mwo_scans", "mwo_tiles", "mwo_objects", "mwo_cache_hits", "mwo_empty",
+            "mob_select_hits", "mob_select_misses", "mob_emit_misses", "mob_legacy_misses", "stats_self_alloc",
+            "net_cap_bytes", "net_cap_packets", "net_cap_time", "net_cap_waiting",
+            "vm_margin_mesh", "vm_margin_culled", "vm_margin_list", "vm_ring_tiles_skipped", "vm_ring_objects_skipped", "vm_body_mobiles_skipped",
+            "fill_chunks", "walk_band_tiles", "hidden_band_tiles", "cull_y" };
 
         private static readonly long[] _start = new long[PHASES];
         private static readonly long[] _acc = new long[PHASES];
@@ -277,12 +359,13 @@ namespace ClassicUO
         private static readonly int[] _sortScratchI = DevBench.FrameStats && !Diagnostics.On ? new int[CAPACITY] : null;
 
         private static int _count;
-        private static long _lastEnd, _windowStart, _endDrawStart, _allocThread, _allocTotalStart;
+        private static long _lastEnd, _windowStart, _endDrawStart, _allocThread, _allocTotalStart, _allocSelfWindow;
         private static long _pumpFrom;
         private static int _gc0, _gc1, _gc2;
         private static TimeSpan _pauseStart;
         private static bool _recording;
         private static string _tag = "";
+        private static int _tagId;
         private static int _windowIndex;
 
         private static T[][] CreateArrays<T>(int n)
@@ -377,6 +460,17 @@ namespace ClassicUO
             }
         }
 
+        /// <summary>A network drain's cap result (<see cref="Network.NetClient.LastDrainCap"/>: 0 none, 1 bytes, 2 packets, 3 time) and
+        /// the socket bytes still waiting after it.</summary>
+        public static void NoteDrainCap(int cap, int waiting)
+        {
+            if (On && cap != 0)
+            {
+                _cur[(int)FrameCounter.NetCapBytes + cap - 1]++;
+                _cur[(int)FrameCounter.NetCapWaiting] = waiting;
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void Inc(FrameCounter counter)
         {
@@ -442,6 +536,7 @@ namespace ClassicUO
         public static void StartWindow(string tag)
         {
             _tag = tag ?? "";
+            _tagId = SlowFrameStats.TagId(_tag);
             _recording = true;
             _windowStart = 0;
             // [gc] lines cover collections from here on, not ones from before the window
@@ -485,7 +580,11 @@ namespace ClassicUO
                 return;
             }
 #endif
+            // the timeline's slow-frame line allocates once per frame over 8 ms: instrumentation, not the game's
+            long selfFrom = GC.GetAllocatedBytesForCurrentThread();
             SessionTick(now);
+            long self = GC.GetAllocatedBytesForCurrentThread() - selfFrom;
+            _allocSelfWindow += self;
 
             if (!_recording)
             {
@@ -504,6 +603,7 @@ namespace ClassicUO
                 _count = 0;
                 _allocThread = GC.GetAllocatedBytesForCurrentThread();
                 _allocTotalStart = GC.GetTotalAllocatedBytes();
+                _allocSelfWindow = 0;
                 _gc0 = GC.CollectionCount(0);
                 _gcSeen = _gc0; // the [gc] lines and the window's gc counts start at the same frame
                 _gc1 = GC.CollectionCount(1);
@@ -534,7 +634,8 @@ namespace ClassicUO
                 if (On) CompletePhases();
 
                 long alloc = GC.GetAllocatedBytesForCurrentThread();
-                _cur[(int)FrameCounter.AllocBytes] = (int)Math.Min(int.MaxValue, alloc - _allocThread);
+                _cur[(int)FrameCounter.AllocBytes] = (int)Math.Min(int.MaxValue, alloc - _allocThread - self);
+                _cur[(int)FrameCounter.StatsSelfAlloc] = (int)Math.Min(int.MaxValue, self);
                 _allocThread = alloc;
 
                 if (GC.CollectionCount(0) != _gcSeen)
@@ -572,13 +673,12 @@ namespace ClassicUO
                                                     _acc[(int)FramePhase.WorldItems] - _acc[(int)FramePhase.WorldEffectsText] -
                                                     _acc[(int)FramePhase.WorldEcs];
             _acc[(int)FramePhase.UpdateOther] = _acc[(int)FramePhase.Update] - _acc[(int)FramePhase.Packets] -
-                                                _acc[(int)FramePhase.PluginTick] - _acc[(int)FramePhase.SceneUpdate] -
+                                                _acc[(int)FramePhase.SceneUpdate] -
                                                 _acc[(int)FramePhase.UiUpdate];
             _acc[(int)FramePhase.DrawOther] = _acc[(int)FramePhase.Draw] - _acc[(int)FramePhase.DrawSetup] - _acc[(int)FramePhase.Lights] -
                                               _acc[(int)FramePhase.WorldPrepare] - _acc[(int)FramePhase.WorldDraw] -
                                               _acc[(int)FramePhase.SceneDrawUi] - _acc[(int)FramePhase.UiDraw] -
-                                              _acc[(int)FramePhase.Cursor] - _acc[(int)FramePhase.Composite] -
-                                              _acc[(int)FramePhase.PluginDraw];
+                                              _acc[(int)FramePhase.Cursor] - _acc[(int)FramePhase.Composite];
             _acc[(int)FramePhase.BatcherGpuCalls] = UltimaBatcher2D.FrameGpuTicks;
             _acc[(int)FramePhase.PrepRest] = _acc[(int)FramePhase.WorldPrepare] - _acc[(int)FramePhase.PrepSetup] - _acc[(int)FramePhase.PrepWalk] - _acc[(int)FramePhase.PrepGpuMasks] -
                                              _acc[(int)FramePhase.PrepHidden] - _acc[(int)FramePhase.PrepFoliageFinish] -
@@ -593,6 +693,9 @@ namespace ClassicUO
             _cur[(int)FrameCounter.FnaUploadBytes] = UltimaBatcher2D.FrameUploadBytes;
             _cur[(int)FrameCounter.Gumps] = UIManager.Gumps.Count;
             SampleMapLoading();
+#if CUO_DEVTOOLS
+            Game.Scenes.MobileWallOrder.FlushFrameCounters();
+#endif
         }
 
         private static int _lastSync, _lastPrefetch;
@@ -621,8 +724,8 @@ namespace ClassicUO
 
         private static bool _sessionAfterReport;
 
-        // event_loop: the loop's waits since the last present, each up to the time it asked for (an oversleep stays in the
-        // frame). With present_on_change an idle frame follows a long wait on purpose; counted, every such frame was a "slow
+        // event loop: the loop's waits since the last present, each up to the time it asked for (an oversleep stays in the
+        // frame). With present-on-change an idle frame follows a long wait on purpose; counted, every such frame was a "slow
         // frame" and its log line allocated on every present (evloop-4 alloc-g/alloc-l, switch on)
         private static long _sessionWaitTicks;
 
@@ -651,6 +754,7 @@ namespace ClassicUO
                 if (_sessionStart != 0)
                 {
                     // logout or disconnect: the next login starts a new timeline, and its first frames are login frames again
+                    FlushSlowFrames("session");
                     Log.Info("[gcs] session ended");
                     _sessionStart = 0;
                     WorldShown = false;
@@ -658,6 +762,8 @@ namespace ClassicUO
 
                 WorldHeld = false;
                 _sessionAfterReport = false;
+                _poolMap = -1;
+                _poolAfterAt = -1;
                 _sessionLast = now;
                 _sessionWaitTicks = 0;
                 SessionBaseline();
@@ -692,6 +798,7 @@ namespace ClassicUO
             double frameMs = BusyFrameMs(now - _sessionLast, _sessionWaitTicks, Stopwatch.Frequency);
             _sessionLast = now;
             _sessionWaitTicks = 0;
+            PoolTeleportTick(t, inv);
             int seen0 = GC.CollectionCount(0);
 
             if (seen0 != _sessionGcSeen0)
@@ -721,7 +828,7 @@ namespace ClassicUO
 
             if (frameMs > 8 && afterReport)
             {
-                Log.Info(string.Format(inv, "[gcs] +{0:0.00}s slow frame {1:0.00} ms, after a window report (not counted)", t, frameMs));
+                SlowFrameStats.NoteAfterReport();
             }
             else if (frameMs > 8)
             {
@@ -735,7 +842,9 @@ namespace ClassicUO
                     _sessionSlowPlayMax = Math.Max(_sessionSlowPlayMax, frameMs);
                 }
 
-                Log.Info(string.Format(inv, "[gcs] +{0:0.00}s slow frame {1:0.00} ms, {2}, tag {3}", t, frameMs, kind, _recording ? _tag : "-"));
+                // in memory, formatted by FlushSlowFrames (window report, summary, session end, exit): a log line here ran a
+                // string.Format and a locked console write on the game thread for every slow frame
+                SlowFrameStats.Record(t, frameMs, !held ? SlowFrameKind.Play : WorldShown ? SlowFrameKind.Held : SlowFrameKind.Login, _recording ? _tagId : 0);
             }
 
             if (t >= _sessionNextSummary && _sessionNextSummary <= 60)
@@ -743,6 +852,7 @@ namespace ClassicUO
                 Log.Info(string.Format(inv, "[gcs] summary +{0}s: collections {1} (gen1+ {2}, gen2 {3}), pause {4:0.0} ms; in play frames {5} ({6:0.0} ms); frames over 8 ms: play {7} (max {8:0.0} ms), held or login {9}",
                     _sessionNextSummary, _sessionGcs, _sessionGc1, _sessionGc2, _sessionPause, _sessionGcsPlay, _sessionPausePlay, _sessionSlowPlay, _sessionSlowPlayMax, _sessionSlowHeld));
                 _sessionNextSummary += 20;
+                FlushSlowFrames("session");
             }
 
             if (t >= _sessionNextPools)
@@ -753,10 +863,56 @@ namespace ClassicUO
                 Log.Info(string.Format(inv, "[gcs] pools +{0:0}s: chunks created {1}, pooled {2}; lands new {3}, pooled {4}; statics new {5}, pooled {6}; statics mesh capacity (sprites:chunks){7}",
                     t, Game.Map.Chunk.TotalCreated, world?.ChunkPool.Count ?? 0, Game.GameObjects.Land.TotalNew, recycler?.PooledLands ?? 0,
                     Game.GameObjects.Static.TotalNew, recycler?.PooledStatics ?? 0, Game.Map.Chunk.DescribeMeshCapacities(world, world?.Map)));
+                var maps = Client.Game?.UO?.FileManager?.Maps;
+                Log.Info(string.Format(inv, "[bufpools] +{0:0}s: {1} | renderedText pooled {2}/{3} miss {4} drop {5} | region prefetch dropped {6} | bake trimmed {7}",
+                    t, Uo.Buffers.PoolStats.Format(), Game.RenderedText.PoolCount, Game.RenderedText.PoolMax,
+                    Game.RenderedText.PoolMisses, Game.RenderedText.PoolDropped, maps?.PendingDropped ?? 0, Uo.Render.BakeJob.TrimmedJobs));
+                var items = world?.ItemPoolIfCreated;
+                Log.Info(string.Format(inv, "[objpools] +{0:0}s: items {1}/{2} offered {3} reused {4} dropped {5} overflow {6} | chunks {7}/{8} | lands {9}/{10} statics {11}/{12} | frameCache {13}/{14} miss {15} drop {16} | wornCache {17}/{18} miss {19} drop {20} | tileEntries {21:0.00}/{22:0.00} MB hw {23:0.00} miss {24} drop {25}",
+                    t, items?.Count ?? 0, Game.ItemPool.MaxPooled, items?.Offered ?? 0, items?.Reused ?? 0, items?.Dropped ?? 0, items?.Overflow ?? 0,
+                    world?.ChunkPool.Count ?? 0, Game.Constants.PREDICTABLE_CHUNKS,
+                    recycler?.PooledLands ?? 0, Game.Map.MapObjectRecycler.MaxLands, recycler?.PooledStatics ?? 0, Game.Map.MapObjectRecycler.MaxStatics,
+                    Game.MobileFrameCache.PoolCount, Game.MobileFrameCache.PoolMax, Game.MobileFrameCache.PoolMisses, Game.MobileFrameCache.PoolDropped,
+                    Game.WornCache.PoolCount, Game.WornCache.PoolMax, Game.WornCache.PoolMisses, Game.WornCache.PoolDropped,
+                    Game.Map.DynamicTileIndex.EntryPool.PooledBytes / 1048576.0, Game.Map.DynamicTileIndex.EntryPool.MaxPooledBytes / 1048576.0,
+                    Game.Map.DynamicTileIndex.EntryPool.HighWaterBytes / 1048576.0, Game.Map.DynamicTileIndex.EntryPool.Misses, Game.Map.DynamicTileIndex.EntryPool.Dropped));
                 _sessionAfterReport = true;
             }
 
             SessionBaseline();
+        }
+
+        // the large pool at each teleport (a facet change or a jump of more than 32 tiles): at the jump (what the old area
+        // holds) and 5 s later (after the region swap), the evidence for the per-use caps (LargePoolCaps)
+        private static int _poolMap = -1, _poolX, _poolY;
+        private static double _poolAfterAt = -1;
+
+        private static void PoolTeleportTick(double t, CultureInfo inv)
+        {
+            var world = Client.Game?.UO?.World;
+            var player = world?.Player;
+
+            if (player == null)
+            {
+                return;
+            }
+
+            int map = world.MapIndex, x = player.X, y = player.Y;
+
+            if (_poolMap >= 0 && (map != _poolMap || Math.Max(Math.Abs(x - _poolX), Math.Abs(y - _poolY)) > 32))
+            {
+                Log.Info(string.Format(inv, "[bufpools] teleport +{0:0.0}s map {1} -> {2} ({3},{4}): {5}", t, _poolMap, map, x, y, Uo.Buffers.PoolStats.Format()));
+                _poolAfterAt = t + 5;
+            }
+            else if (_poolAfterAt >= 0 && t >= _poolAfterAt)
+            {
+                _poolAfterAt = -1;
+                Log.Info(string.Format(inv, "[bufpools] teleport+5s +{0:0.0}s: {1}", t, Uo.Buffers.PoolStats.Format()));
+            }
+
+            _poolMap = map;
+            _poolX = x;
+            _poolY = y;
         }
 
         // one line per garbage collection seen at the end of a recorded frame: what kind, how long, what it kept
@@ -854,11 +1010,31 @@ namespace ClassicUO
             Array.Clear(_cur, (int)FrameCounter.Tiles, COUNTERS - (int)FrameCounter.Tiles);
         }
 
+        // The slow frames since the last flush as text; runs in the window report, a summary, a session end and at process exit
+        private static void FlushSlowFrames(string scope)
+        {
+            var sb = new StringBuilder(1024);
+
+            if (SlowFrameStats.Flush(sb, scope))
+            {
+                Log.Info(sb.ToString());
+            }
+        }
+
+        private static bool _exitHooked;
+
         private static void Report(long now)
         {
+            if (!_exitHooked)
+            {
+                _exitHooked = true;
+                AppDomain.CurrentDomain.ProcessExit += (_, _) => FlushSlowFrames("exit");
+            }
+
+            FlushSlowFrames("window");
             _sessionAfterReport = true;
             double seconds = (now - _windowStart) / (double)Stopwatch.Frequency;
-            long allocTotal = GC.GetTotalAllocatedBytes() - _allocTotalStart;
+            long allocTotal = GC.GetTotalAllocatedBytes() - _allocTotalStart - _allocSelfWindow;
             int gc0 = GC.CollectionCount(0) - _gc0, gc1 = GC.CollectionCount(1) - _gc1, gc2 = GC.CollectionCount(2) - _gc2;
             double pauseMs = (GC.GetTotalPauseDuration() - _pauseStart).TotalMilliseconds;
             int n = _count;
@@ -1010,6 +1186,7 @@ namespace ClassicUO
             sb.Append(inv, $"  frame max {frameMax:0.00} ms, hitches >8 ms {hitch8}, >16 ms {hitch16}; without Present: max {cpuMax:0.00} ms, >8 ms {cpuHitch8}, >16 ms {cpuHitch16}; worst frame: {topFrame}\n");
             sb.Append(inv, $"  Update+Draw max {workMax:0.00} ms, >8 ms {workHitch8}, >16 ms {workHitch16}; worst: {topWork}\n");
             json.Append(inv, $",\"frame_max\":{frameMax:0.000},\"hitch8\":{hitch8},\"hitch16\":{hitch16},\"cpu_max\":{cpuMax:0.000},\"cpu_hitch8\":{cpuHitch8},\"cpu_hitch16\":{cpuHitch16},\"worst\":\"{topFrame}\"");
+            json.Append(inv, $",\"anim_freeze\":{(Game.AnimFreeze.On ? "true" : "false")}");
             json.Append(inv, $",\"work_max\":{workMax:0.000},\"work_hitch8\":{workHitch8},\"work_hitch16\":{workHitch16},\"worst_work\":\"{topWork}\"");
 
             json.Append(",\"counts\":{");

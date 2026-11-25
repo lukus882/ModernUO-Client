@@ -121,25 +121,17 @@ namespace ClassicUO.Game.UI.Controls
                 return Client.Game.UO.Arts.TryGetArtSize(graphic, out width, out height);
             }
 
-            // pack gumps only: a MUL/UOP size can be the archive's while a loose Gumps/<id>.gump overrides the image
-            if (Client.Game.UO.FileManager.Gumps.FromPack
-                && Client.Game.UO.Gumps.TryGetSize(graphic, out width, out height) && width > 0 && height > 0)
-            {
-                return true;
-            }
-
-            // MUL/UOP gumps (CUO_PACK_GUMPS=0) and gumps without a size: decode, as before
-            ref readonly var spriteInfo = ref Client.Game.UO.Gumps.GetGump(graphic);
-            width = spriteInfo.UV.Width;
-            height = spriteInfo.UV.Height;
-
-            return spriteInfo.Texture != null;
+            // every pack gump has a size (GumpsLoader.CheckRecord refuses a record without one): no decode needed
+            return Client.Game.UO.Gumps.TryGetSize(graphic, out width, out height);
         }
 
         public ushort Hue { get; set; }
         public bool IsPartialHue { get; set; }
         public bool HighlightOnMouseOver { get; set; }
         public bool CanPickUp { get; set; }
+
+        // the container whose gump is hovered (ContainerGump.Update, HighlightContainerWhenSelected), as latched for the UI pass
+        internal static bool IsSelectedContainer(uint serial) => serial != 0 && serial == SelectedObject.UiSelectedContainerSerial;
 
         public override void Update()
         {
@@ -188,7 +180,7 @@ namespace ClassicUO.Game.UI.Controls
             bool partialHue = IsPartialHue;
             ushort hue = Hue;
 
-            if (HighlightOnMouseOver && MouseIsOver || LocalSerial == SelectedObject.SelectedContainer?.Serial)
+            if (HighlightOnMouseOver && MouseIsOver || IsSelectedContainer(LocalSerial))
             {
                 hue = 0x0035;
                 partialHue = false;

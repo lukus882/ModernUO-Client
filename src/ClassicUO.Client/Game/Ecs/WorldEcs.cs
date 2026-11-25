@@ -619,6 +619,11 @@ namespace ClassicUO.Game
                 t.AnimDue = Time.Ticks;
                 t.IdleDue = Mobile.NextIdleDue();
             }
+            else if (!IdleOnSpawn.Enabled && !e.IsNull && e.HasComponent<AnimationTimer>())
+            {
+                // idle_on_spawn off: the first idle at the steady-state residual of the idle delay, not on the first update
+                e.GetComponent<AnimationTimer>().IdleDue = Mobile.FirstIdleDue();
+            }
 
             WriteClock(mobile, e);
         }
@@ -673,7 +678,7 @@ namespace ClassicUO.Game
         }
 
 #if CUO_DEVTOOLS
-        // CLEANUP(release): E4 stats (CUO_MOBILE_UPDATE_CHECK=1 or "stats" logs the counts; T9 S8c deleted its clock
+        // E4 stats (CUO_MOBILE_UPDATE_CHECK=1 or "stats" logs the counts; T9 S8c deleted its clock
         // comparison: the clock is written with the timer and the queue it is derived from)
         public static readonly bool MobileUpdateStats = Environment.GetEnvironmentVariable("CUO_MOBILE_UPDATE_CHECK") is "1" or "stats";
 #else
@@ -954,7 +959,7 @@ namespace ClassicUO.Game
             if (MobileAnimationSystem.CacheCheck && Time.Ticks >= _cacheLogAt)
             {
                 _cacheLogAt = Time.Ticks + 5000;
-                Log.Info($"[mobile-cache-check] selections reused {MobileFrameCache.SelectHits}, run {MobileFrameCache.SelectMisses}; checked {MobileAnimationSystem.CheckSelects}, {MobileAnimationSystem.CheckSelectDiffs} different | instances replayed {MobileFrameCache.EmitHits}, emitted {MobileFrameCache.EmitMisses}; checked {MobileSpriteExtract.CheckReplays}, {MobileSpriteExtract.CheckReplayDiffs} different | legacy calls replayed {MobileFrameCache.LegacyHits}, selected {MobileFrameCache.LegacyMisses}; checked {MobileSpriteExtract.CheckLegacyReplays}, {MobileSpriteExtract.CheckLegacyReplayDiffs} different");
+                Log.Info($"[mobile-cache-check] selections reused {MobileFrameCache.SelectHits}, run {MobileFrameCache.SelectMisses}; checked {MobileAnimationSystem.CheckSelects}, {MobileAnimationSystem.CheckSelectDiffs} different | instances replayed {MobileFrameCache.EmitHits}, emitted {MobileFrameCache.EmitMisses}; checked {MobileSpriteExtract.CheckReplays}, {MobileSpriteExtract.CheckReplayDiffs} different | legacy calls replayed {MobileFrameCache.LegacyHits}, selected {MobileFrameCache.LegacyMisses}; checked {MobileSpriteExtract.CheckLegacyReplays}, {MobileSpriteExtract.CheckLegacyReplayDiffs} different | pool guards: frame double returns {MobileFrameCache.DoubleReturns}, owner mismatches {MobileFrameCache.OwnerMismatches}, worn double returns {WornCache.DoubleReturns}, worn serial mismatches {WornCache.SerialMismatches}");
             }
 #endif
 
@@ -977,6 +982,7 @@ namespace ClassicUO.Game
             {
                 _stepLogAt = Time.Ticks + 5000;
                 Log.Info(StepSystem.Summary());
+                Log.Info(StepDrain.Summary());
             }
 
             if ((MobileAnimationSystem.InputCheck || MobileAnimationSystem.InputBench) && Time.Ticks >= _inputLogAt)

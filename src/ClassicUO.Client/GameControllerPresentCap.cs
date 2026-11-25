@@ -25,13 +25,51 @@ namespace ClassicUO
         internal ulong PresentedFrameCount { get; private set; }
 #endif
 
+        // ---- vsync_mailbox ----
+        private PresentModeKind _presentMode;
+        internal PresentModeKind PresentMode => _presentMode;
+
+        /// <summary>Sets the hint FNA3D reads at device creation and at every backbuffer reset from vsync_mailbox.</summary>
+        internal static void ApplyMailboxHint() => SDL_SetHint(PresentModeRule.MailboxHint, Settings.GlobalSettings.VsyncMailbox ? "1" : "0");
+
+        /// <summary>Recomputes the present mode after the device is created or reset, on the inputs FNA3D used.</summary>
+        private void RefreshPresentMode()
+        {
+            var interval = GraphicsDevice.PresentationParameters.PresentationInterval;
+            bool vsync = interval == Microsoft.Xna.Framework.Graphics.PresentInterval.One || interval == Microsoft.Xna.Framework.Graphics.PresentInterval.Default;
+            bool sdlGpu = _gpuDevice != IntPtr.Zero;
+            bool hint = sdlGpu && vsync && SDL_GetHintBoolean(PresentModeRule.MailboxHint, false);
+            _presentMode = PresentModeRule.Choose(vsync, sdlGpu, hint,
+                hint && SDL_WindowSupportsGPUPresentMode(_gpuDevice, Window.Handle, SDL_GPUPresentMode.SDL_GPU_PRESENTMODE_MAILBOX),
+                sdlGpu && !vsync && SDL_WindowSupportsGPUPresentMode(_gpuDevice, Window.Handle, SDL_GPUPresentMode.SDL_GPU_PRESENTMODE_IMMEDIATE));
+        }
+
+        /// <summary>vsync_mailbox at run time (the session driver): a backbuffer reset makes FNA3D read the hint again.</summary>
+        internal void SetVsyncMailbox(bool value)
+        {
+            if (Settings.GlobalSettings.VsyncMailbox == value)
+            {
+                return;
+            }
+
+            Settings.GlobalSettings.VsyncMailbox = value;
+            ApplyMailboxHint();
+
+            if (GraphicManager.SynchronizeWithVerticalRetrace)
+            {
+                GraphicsDevice.Reset();
+            }
+        }
+
         private bool DisplayDrawDue(bool inactive, bool minimized)
         {
             bool observe = false;
 #if CUO_DEVTOOLS
             observe = PresentCapCheck.On;
 #endif
-            if (!Settings.GlobalSettings.PresentAtDisplayRate && !observe)
+            bool mailbox = _presentMode == PresentModeKind.Mailbox;
+
+            if (!Settings.GlobalSettings.PresentAtDisplayRate && !mailbox && !observe)
             {
                 _displayCapActive = false;
                 _displaySchedule = default;
@@ -55,29 +93,28 @@ namespace ClassicUO
                 }
             }
 
+            // vsync_present_on_change needs the event loop: the legacy loop does not wait on skipped frames, so with vsync it
+            // would spin instead of blocking in Present. Mailbox runs the schedule on both loops, as vsync off does: its Present
+            // never blocked, so the legacy loop spins on skipped frames either way (2ff7d0fb2)
             _displayCapActive = !minimized && _displayPeriod > 0 && DisplayRateSchedule.Enabled(
                 Settings.GlobalSettings.PresentAtDisplayRate, Settings.GlobalSettings.FPS,
-                GraphicManager.SynchronizeWithVerticalRetrace, inactive);
+                GraphicManager.SynchronizeWithVerticalRetrace, mailbox, inactive,
+                Settings.GlobalSettings.VsyncPresentOnChange && _tickMode == LoopMode.Event);
             bool due = _displaySchedule.Due(now, _displayCapActive ? _displayPeriod : 0);
 #if CUO_DEVTOOLS
             if (PresentCapCheck.On)
-                PresentCapCheck.Update(now, Settings.GlobalSettings.PresentAtDisplayRate, _displayCapActive, _displayHz, _displayPeriod);
+                PresentCapCheck.Update(now, Settings.GlobalSettings.PresentAtDisplayRate, _displayCapActive, _displayHz, _displayPeriod,
+                    Settings.GlobalSettings.MotionAboveDisplayRate && _presentMode != PresentModeKind.Vsync ? LoopTiming.MotionRateMultiple : 1);
 #endif
             return due;
         }
 
-        private double MsUntilDisplayDraw()
-            => Math.Max(0, (_displaySchedule.Next - Stopwatch.GetTimestamp()) * 1000.0 / Stopwatch.Frequency);
-
-        // ---- present_on_change (evloop-2) ----
-        private bool _presentOnChange; // this tick: event loop, display-rate cap active and the switch on
-        private bool _changePending, _continuous;
-        private ChangeReason _changeWhy; // what set _changePending since the last draw (CUO_ANIM_DUE_CHECK logs it)
+        // ---- present-on-change (evloop-2) ----
+        private bool _presentOnChange; // this tick: event loop and display-rate cap active
+        private bool _changePending, _continuous, _drewMotion;
         private long _lastDrawTs, _pendingNetTs, _drawnNetTs, _motionSeen, _partialReadTs;
 
-        private static bool PresentOnChangeSwitch => Settings.GlobalSettings.PresentOnChange;
-
-        // ---- present_on_change_anim_due (evloop-4) ----
+        // ---- the next visual change (evloop-4, baked in after quiet-1115) ----
         // _visualDueTick: the earliest visual due tick seen by the last RefreshChange (long.MaxValue: none); once Time.Ticks is
         // past it the change has happened in this Update. _netEchoTick: one present 250 ms after a dispatched packet, for the
         // UI that polls packet-fed data (status 250 ms, info bar 125 ms, counter bar 100 ms) and shows it after the packet's own
@@ -85,38 +122,42 @@ namespace ClassicUO
         private long _visualDueTick = long.MaxValue, _netEchoTick = long.MaxValue;
         private const int NetEchoMs = 250;
 
-        private static bool AnimDueSwitch => Settings.GlobalSettings.PresentOnChangeAnimDue;
-
-        // the anim-due schedule decides idle frames: the switch is on and the checker is not forcing display-rate frames
-        private static bool AnimDueScheduling
-        {
-            get
-            {
+        private long NextVisualTick => Math.Min(Math.Min(VisualDue.NextTick, _netEchoTick), AssetWake.FallbackTick);
 #if CUO_DEVTOOLS
-                if (AnimDueCheck.On)
-                {
-                    return false;
-                }
+        private int _assetPublishedAtDraw;
 #endif
-                return AnimDueSwitch;
-            }
-        }
 
-        private static bool AnimDueTracking
+        // asset_ready_wake: the frame is incomplete when the scene missed something visible with a load pending (Gpu), or any
+        // worker decode (art, texmap, gump; animation directions on the Legacy world) is still pending at its end (Legacy draws
+        // those as nothing). On the Gpu world the Legacy directions decoding are frame counts and picking masks, never drawn
+        // (its mobiles wait on anim pages, CauseAnimPages): counted, they made every body change incomplete until drained,
+        // and the directions the upload budget deferred sent no completion (bench-000973: 80 fallbacks in the bodies step).
+        private void EndAssetFrame()
         {
-            get
-            {
-#if CUO_DEVTOOLS
-                if (AnimDueCheck.On)
-                {
-                    return true;
-                }
-#endif
-                return AnimDueSwitch;
-            }
-        }
+            int pending = (UO.Arts?.PendingDecodes ?? 0) + (UO.Texmaps?.PendingDecodes ?? 0) + (UO.Gumps?.PendingDecodes ?? 0);
+            bool animPending = !AnimFrameCount.GpuWorld && (UO.Animations?.PendingDirections ?? 0) != 0;
+            bool incomplete = AssetWake.SceneIncomplete || pending != 0 || animPending;
+            long resumeTick = long.MaxValue;
 
-        private long NextVisualTick => Math.Min(VisualDue.NextTick, _netEchoTick);
+            if (animPending && UO.Animations.DeferredDrainTimestamp is var resume and not 0)
+            {
+                long ts = Stopwatch.GetTimestamp();
+                resumeTick = Time.Ticks + Math.Max(1L, (resume - ts) * 1000 / Stopwatch.Frequency + 1);
+            }
+#if CUO_DEVTOOLS
+            if (AssetWakeCheck.On)
+            {
+                int ready = (UO.Arts?.ReadyDecodes ?? 0) + (UO.Texmaps?.ReadyDecodes ?? 0) + (UO.Gumps?.ReadyDecodes ?? 0)
+                    + (AnimFrameCount.GpuWorld ? 0 : UO.Animations?.ReadyDirections ?? 0);
+                // ready items published before this draw started are completed loads the frame did not use
+                int legacyStale = Math.Max(0, ready - (ClassicUO.Renderer.AssetSignal.PublishedCount - _assetPublishedAtDraw));
+                AssetWakeCheck.EndDraw(incomplete, legacyStale + AssetWake.SceneStale,
+                    AssetWake.SceneStale != 0 ? "Gpu pages (and Legacy decodes)" : "Legacy decodes",
+                    AssetWake.SceneCauses | (pending != 0 ? AssetWake.CauseDecodes : 0) | (animPending ? AssetWake.CauseAnimDecodes : 0));
+            }
+#endif
+            AssetWake.EndDraw(incomplete, Time.Ticks, resumeTick);
+        }
 
         private double MsUntilVisualDue()
         {
@@ -125,13 +166,15 @@ namespace ClassicUO
             return LoopTiming.MsUntilTick(next != long.MaxValue, next, Time.Ticks, Stopwatch.GetElapsedTime(_updateStartTs).TotalMilliseconds);
         }
 
-        private double DisplayIntervalMs => _displayPeriod * 1000.0 / Stopwatch.Frequency;
+        // motion_above_display_rate: the period while something moves (this Update's motion or the last drawn frame's, so the
+        // wait after a motion frame is planned on it) and the present does not block
+        private long PresentPeriod => LoopTiming.PresentPeriod(_displayPeriod, Settings.GlobalSettings.MotionAboveDisplayRate,
+            _presentMode != PresentModeKind.Vsync, _continuous || _drewMotion);
 
-        // 0 = the display interval (LoopTiming.MsUntilPresent never goes below it)
-        private static double IdleRedrawMs => Math.Max(0, Settings.GlobalSettings.EventLoopIdleRedrawMs);
+        private double DisplayIntervalMs => PresentPeriod * 1000.0 / Stopwatch.Frequency;
 
-        // The rate limit runs from the last draw start, not the present end: anchored on the present, every frame would add
-        // its own draw time to the interval (busy GPU frames fell to ~50/s in bench-000791).
+        // The rate limit runs from the last draw start (or its deadline: LoopTiming.PresentAnchor), not the present end: anchored on
+        // the present, every frame would add its own draw time to the interval (busy GPU frames fell to ~50/s in bench-000791).
         private double MsSinceLastPresent(long now)
             => _lastDrawTs == 0 ? double.PositiveInfinity : (now - _lastDrawTs) * 1000.0 / Stopwatch.Frequency;
 
@@ -139,7 +182,6 @@ namespace ClassicUO
         private void NoteNetChange(long ts)
         {
             _changePending = true;
-            _changeWhy |= ChangeReason.Net;
 
             if (_pendingNetTs == 0)
             {
@@ -165,13 +207,12 @@ namespace ClassicUO
                 else
                 {
                     _changePending = true;
-                    _changeWhy |= ChangeReason.Connection;
                 }
             }
         }
 
-        // Continuous motion the loop cannot see as a wake: mobile and boat steps (interpolation, completion, turns) and live
-        // effects. Anything else that animates is covered by the idle redraw.
+        // Visual changes the loop cannot see as a wake: mobile and boat steps (interpolation, completion, turns), sources that
+        // change every frame while active, and the next due visual change (VisualDue, filled during Update and Draw).
         private void RefreshChange()
         {
             long motion = StepSystem.Interpolated + StepSystem.Completed + StepSystem.Turns
@@ -181,94 +222,61 @@ namespace ClassicUO
             {
                 _motionSeen = motion;
                 _changePending = _continuous = true;
-                _changeWhy |= ChangeReason.Motion;
             }
 
-            // present_on_change_anim_due: effects report their next change into VisualDue (EffectSystem.NoteVisualDue); without
-            // it every live effect counts as motion
-            if (!AnimDueTracking && UO.World is { InGame: true } world && !world.Effects.IsEmpty)
+            if (VisualDue.Continuous != VisualSource.None)
             {
                 _changePending = _continuous = true;
-                _changeWhy |= ChangeReason.Effects;
             }
 
-            if (AnimDueTracking)
+            if (AssetWake.ChangeDue)
             {
-                if (VisualDue.Continuous != VisualSource.None)
-                {
-                    _changePending = _continuous = true;
-                    _changeWhy |= ChangeReason.Continuous;
-                }
-
-                if (LoopTiming.VisualDueReached(_visualDueTick, Time.Ticks))
-                {
-                    _changePending = true;
-                    _changeWhy |= ChangeReason.Due;
-                }
-
-                if (LoopTiming.VisualDueReached(_netEchoTick, Time.Ticks))
-                {
-                    _netEchoTick = long.MaxValue;
-                }
-
-                _visualDueTick = NextVisualTick;
+                _changePending = true;
             }
+
+            if (LoopTiming.VisualDueReached(_visualDueTick, Time.Ticks))
+            {
+                _changePending = true;
+            }
+
+            if (LoopTiming.VisualDueReached(_netEchoTick, Time.Ticks))
+            {
+                _netEchoTick = long.MaxValue;
+            }
+
+            _visualDueTick = NextVisualTick;
         }
 
-        private bool PresentOnChangeDue(bool gridDue)
+        private bool PresentOnChangeDue()
         {
             RefreshChange();
-            long now = Stopwatch.GetTimestamp();
-            bool animDue = AnimDueScheduling;
-            bool due = LoopTiming.PresentDue(_changePending, MsSinceLastPresent(now), DisplayIntervalMs, IdleRedrawMsFor(animDue), animDue,
-                animDue ? MsUntilVisualDue() : double.PositiveInfinity);
-#if CUO_DEVTOOLS
-            if (PresentChangeCheck.On)
-                PresentChangeCheck.Tick(now, true, gridDue, due, _changePending, _displayPeriod);
-#endif
-            return due;
+
+            return LoopTiming.PresentDue(_changePending, MsSinceLastPresent(Stopwatch.GetTimestamp()), DisplayIntervalMs, MsUntilVisualDue());
         }
 
         private double MsUntilPresentOnChange()
-        {
-            bool animDue = AnimDueScheduling;
-
-            return LoopTiming.MsUntilPresent(_changePending, MsSinceLastPresent(Stopwatch.GetTimestamp()), DisplayIntervalMs,
-                IdleRedrawMsFor(animDue), animDue, animDue ? MsUntilVisualDue() : double.PositiveInfinity);
-        }
-
-        // CUO_ANIM_DUE_CHECK draws idle frames at the display interval (idle redraw 0) so every frame the signal would skip is
-        // drawn and compared
-        private static double IdleRedrawMsFor(bool animDue)
-        {
-#if CUO_DEVTOOLS
-            if (AnimDueCheck.On)
-            {
-                return 0;
-            }
-#endif
-            return IdleRedrawMs;
-        }
+            => LoopTiming.MsUntilPresent(_changePending, MsSinceLastPresent(Stopwatch.GetTimestamp()), DisplayIntervalMs, MsUntilVisualDue());
 
         // Draw start: what changed so far is in this frame; later changes stay pending for the next one. A frame drawn during
-        // motion or effects keeps the next one due one interval later (the motion advances in Update, after the wait).
+        // motion or effects keeps the next one due one interval later (the motion advances in Update, after the wait). The
+        // interval runs from this draw's deadline when it was drawn soon after it (LoopTiming.PresentAnchor), so continuous
+        // motion presents at the display rate.
         private void BeginPresentedChange()
         {
 #if CUO_DEVTOOLS
-            if (AnimDueCheck.On)
-            {
-                AnimDueCheck.BeginFrame(_changePending, _changeWhy, _visualDueTick);
-                UltimaBatcher2D.SignatureOn = Uo.Render.WorldRenderer.SignatureOn = true;
-                _uoSpriteBatch.FrameSignature = 0;
-                _uoSpriteBatch.SignatureSprites = 0;
-                Uo.Render.WorldRenderer.LastSignature = 0;
-            }
+            if (VsyncPresentCheck.On) VsyncPresentCheck.Draw(_continuous);
 #endif
-            _lastDrawTs = Stopwatch.GetTimestamp();
+            long now = Stopwatch.GetTimestamp();
+            long period = _presentOnChange ? PresentPeriod : 0;
+#if CUO_DEVTOOLS
+            if (MotionRateCheck.On && _presentOnChange)
+                MotionRateCheck.Draw(now, _lastDrawTs, period, _displayPeriod, Settings.GlobalSettings.MotionAboveDisplayRate, _presentMode, _displayHz);
+#endif
+            _lastDrawTs = LoopTiming.PresentAnchor(_lastDrawTs, now, period);
+            _drewMotion = _continuous;
             _drawnNetTs = _pendingNetTs;
             _pendingNetTs = 0;
             _changePending = _continuous;
-            _changeWhy = _continuous ? ChangeReason.Carried : ChangeReason.None;
             _continuous = false;
         }
 
@@ -285,18 +293,9 @@ namespace ClassicUO
 
                 _drawnNetTs = 0;
             }
-#if CUO_DEVTOOLS
-            if (PresentChangeCheck.On) PresentChangeCheck.Present(now);
-
-            if (AnimDueCheck.On && _presentOnChange)
-            {
-                AnimDueCheck.EndFrame(now, _uoSpriteBatch.FrameSignature, Uo.Render.WorldRenderer.LastSignature,
-                    _uoSpriteBatch.SignatureSprites, AnimDueSwitch, VisualDue.Continuous, VisualDue.NextSource, NextVisualTick, Time.Ticks);
-            }
-#endif
         }
 
-        // present_on_change: a non-blocking drain and dispatch outside Update, right after Present and before the wait (never
+        // present-on-change: a non-blocking drain and dispatch outside Update, right after Present and before the wait (never
         // between Draw and Present: a handler can change the scene or reset the device there), with the base caps; the socket
         // event is re-armed first so data left or arriving after it wakes the next wait. Sends are flushed after it.
         private void EventDrain()
@@ -326,6 +325,7 @@ namespace ClassicUO
                 {
                     FrameStats.Add(FrameCounter.NetBytes, bytes);
                     FrameStats.Add(FrameCounter.NetPackets, packets);
+                    FrameStats.NoteDrainCap(NetClient.Socket.LastDrainCap, NetClient.Socket.LastDrainRemaining);
                 }
             }
 

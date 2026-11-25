@@ -442,7 +442,7 @@ namespace ClassicUO.Ecs
         public const long VisualEveryFrame = long.MinValue;
 
         /// <summary>
-        /// evloop-4 (present_on_change_anim_due): the game tick after which the mobile's picture next changes without a
+        /// evloop-4 (visual-due tracking): the game tick after which the mobile's picture next changes without a
         /// packet. Steps or opening handles change it every frame. The frame timer changes it only when the frame index can
         /// move (ExecuteAnimation with more than one frame) or a server action can end and switch the group (FromServer). The
         /// idle timer starts an idle action. A due time already past at <paramref name="now"/> belongs to a mobile the
@@ -501,9 +501,9 @@ namespace ClassicUO.Ecs
         public long IdleDue;
 
         /// <summary>
-        /// evloop-4 (present_on_change_anim_due): the frame count of the action the last advance stepped (0 = not known: no
+        /// evloop-4 (visual-due tracking): the frame count of the action the last advance stepped (0 = not known: no
         /// advance since the action was set). <see cref="FrameCount"/> holds it only for a server action; a normal action's
-        /// frames cycle with FrameCount 0, so the next frame was not scheduled (CUO_ANIM_DUE_CHECK mismatches, bench-000827).
+        /// frames cycle with FrameCount 0, so the next frame was not scheduled (a mismatch found in bench-000827).
         /// Read only by <see cref="MobileClockRules.NextVisualTick"/>.
         /// </summary>
         public byte ActionFrames;
@@ -545,6 +545,34 @@ namespace ClassicUO.Ecs
         public byte Head, Count;
         public uint LastStepTime;
         public float OffsetX, OffsetY, OffsetZ;
+
+        // step_drain: the front step's duration in ms, fixed the first time it runs and cleared when it leaves the front
+        // (0: not fixed, the old per-frame timing); the arrival pace it is learned from
+        public ushort FrontDuration;
+        public StepCadence Cadence;
+    }
+
+    [InlineArray(StepCadence.SAMPLES)]
+    public struct StepIntervals
+    {
+        private ushort _e;
+    }
+
+    /// <summary>
+    /// step_drain: a non-local mobile's learned server step pace: the last <see cref="SAMPLES"/> back-to-back intervals
+    /// between sampled move packets (a ring; <see cref="Count"/> used, <see cref="Next"/> the slot written next), the time
+    /// of the last sampled move (<see cref="Anchor"/>) and of the last move, whether a turn-only packet came after it, and
+    /// the run/mount mode the samples were learned in (0: none yet).
+    /// Written only by WorldWriter's step operations (<c>Mobile.NoteStepArrival</c>).
+    /// </summary>
+    public struct StepCadence
+    {
+        public const int SAMPLES = 8;
+
+        public StepIntervals Samples;
+        public byte Count, Next, Mode;
+        public bool TurnSinceMove;
+        public uint Anchor, LastMove;
     }
 
     /// <summary>Per-frame view context of a mobile: overriding hue (highlight, notoriety, out of range...), alpha, step offset.</summary>

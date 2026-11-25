@@ -32,6 +32,8 @@ namespace ClassicUO.Game.UI.Gumps
 
         private static Texture2D _logoTexture2D;
         private Combobox _worldRenderer;
+        private Combobox _graphicsQuality;
+        private int _graphicsQualityShown;
         private Combobox _auraType;
         private Combobox _autoOpenCorpseOptions;
         private InputField _autoOpenCorpseRange;
@@ -100,7 +102,8 @@ namespace ClassicUO.Game.UI.Gumps
                          _chatAdditionalButtonsCheckbox,
                          _chatShiftEnterCheckbox,
                          _enableCaveBorder;
-        private Checkbox _holdShiftForContext, _holdShiftToSplitStack, _reduceFPSWhenInactive, _uncapFPS, _vsync, _sallosEasyGrab, _partyInviteGump, _objectsFading, _textFading, _holdAltToMoveGumps;
+        private Label _presentModeLabel;
+        private Checkbox _holdShiftForContext, _holdShiftToSplitStack, _reduceFPSWhenInactive, _vsync, _sallosEasyGrab, _partyInviteGump, _objectsFading, _textFading, _holdAltToMoveGumps;
         private Combobox _hpComboBox, _healtbarType, _fieldsType, _hpComboBoxShowWhen;
 
         // infobar
@@ -1583,25 +1586,15 @@ namespace ClassicUO.Game.UI.Gumps
             (
                 rightArea,
                 Constants.MIN_FPS,
-                Constants.MAX_FPS,
-                Settings.GlobalSettings.FPS > 0 ? Settings.GlobalSettings.FPS : 240,
+                FrameLimitSlider.Off,
+                FrameLimitSlider.FromSetting(Settings.GlobalSettings.FPS),
                 startX,
                 startY,
                 250
             );
+            _sliderFPS.ValueText = v => v >= FrameLimitSlider.Off ? ResGumps.FPSLimitOff : v.ToString();
 
             startY += text.Bounds.Bottom + 5;
-
-            _uncapFPS = AddCheckBox
-            (
-                rightArea,
-                ResGumps.UncapFPS,
-                Settings.GlobalSettings.FPS <= 0,
-                startX,
-                startY
-            );
-
-            startY += _uncapFPS.Height + 2;
 
             _vsync = AddCheckBox
             (
@@ -1611,6 +1604,9 @@ namespace ClassicUO.Game.UI.Gumps
                 startX,
                 startY
             );
+
+            // vsync_mailbox: "VSync (True Triple Buffering)" while mailbox is in force, plain "VSync" otherwise
+            _presentModeLabel = AddLabel(rightArea, PresentModeText(), startX + _vsync.Width + 4, startY);
 
             startY += _vsync.Height + 2;
 
@@ -1639,6 +1635,23 @@ namespace ClassicUO.Game.UI.Gumps
             );
 
             startY += _worldRenderer.Height + 2;
+
+            Label qualityLabel = AddLabel(rightArea, "Graphics quality (a preset sets the features of its tier)", startX, startY);
+            startY += qualityLabel.Height + 2;
+
+            _graphicsQualityShown = GraphicsQualityIndex(Settings.GlobalSettings);
+
+            _graphicsQuality = AddCombobox
+            (
+                rightArea,
+                new[] { "Low", "Medium", "High", "Custom" },
+                _graphicsQualityShown,
+                startX,
+                startY,
+                200
+            );
+
+            startY += _graphicsQuality.Height + 2;
 
             startX = 5;
             startY += 20;
@@ -3255,41 +3268,6 @@ namespace ClassicUO.Game.UI.Gumps
 
             startY += _disableAutoMove.Height + 2;
 
-            startX = 5;
-            startY += 10;
-
-            NiceButton reloadArt = new NiceButton
-            (
-                startX,
-                startY,
-                190,
-                20,
-                ButtonAction.Activate,
-                ResGumps.ReloadOurAssets,
-                0,
-                TEXT_ALIGN_TYPE.TS_LEFT
-            )
-            {
-                ButtonParameter = -1,
-                IsSelectable = false
-            };
-
-            reloadArt.MouseUp += (sender, e) =>
-            {
-                if (e.Button != MouseButtonType.Left)
-                {
-                    return;
-                }
-
-                Client.Game.UO.Arts.Reload();
-                Client.Game.UO.Gumps.Reload();
-                Client.Game.UO.Sounds.Reload();
-                Client.Game.UO.FileManager.Clilocs.Reload();
-                GameActions.Print(World, ResGumps.OurAssetsReloaded);
-            };
-
-            rightArea.Add(reloadArt);
-
             Add(rightArea, PAGE);
         }
 
@@ -3657,8 +3635,7 @@ namespace ClassicUO.Game.UI.Gumps
             switch (ActivePage)
             {
                 case 1: // general
-                    _sliderFPS.Value = 240;
-                    _uncapFPS.IsChecked = true;
+                    _sliderFPS.Value = FrameLimitSlider.Off;
                     _vsync.IsChecked = false;
                     _reduceFPSWhenInactive.IsChecked = true;
                     _highlightObjects.IsChecked = true;
@@ -3888,12 +3865,15 @@ namespace ClassicUO.Game.UI.Gumps
             }
         }
 
+        /// <summary>The Graphics quality combobox index for the settings: the preset they equal, else 3 (Custom).</summary>
+        private static int GraphicsQualityIndex(Settings settings) => GraphicsTiers.Detect(settings) is { } tier ? (int)tier : 3;
+
         private void Apply()
         {
             WorldViewportGump vp = UIManager.GetGump<WorldViewportGump>();
 
             // general
-            int fps = _uncapFPS.IsChecked ? 0 : _sliderFPS.Value;
+            int fps = FrameLimitSlider.ToSetting(_sliderFPS.Value);
 
             if (Settings.GlobalSettings.FPS != fps)
             {
@@ -3903,6 +3883,24 @@ namespace ClassicUO.Game.UI.Gumps
             if (Settings.GlobalSettings.VSync != _vsync.IsChecked)
             {
                 Client.Game.SetVSync(_vsync.IsChecked);
+            }
+
+            if (_presentModeLabel != null)
+            {
+                _presentModeLabel.Text = PresentModeText();
+            }
+
+            // Custom (index 3) leaves the tier settings as they are; picking a preset again overwrites them
+            if (_graphicsQuality != null && _graphicsQuality.SelectedIndex != _graphicsQualityShown)
+            {
+                if (_graphicsQuality.SelectedIndex <= (int)QualityTier.High)
+                {
+                    GraphicsTiers.Apply(Settings.GlobalSettings, (QualityTier)_graphicsQuality.SelectedIndex);
+                    Settings.GlobalSettings.Save();
+                }
+
+                _graphicsQualityShown = GraphicsQualityIndex(Settings.GlobalSettings);
+                _graphicsQuality.SelectedIndex = _graphicsQualityShown;
             }
 
             string renderer = RendererSelection.SettingValue((WorldRendererMode)_worldRenderer.SelectedIndex);
@@ -4134,9 +4132,7 @@ namespace ClassicUO.Game.UI.Gumps
             {
                 if (vp != null)
                 {
-                    var s = new Point(Client.Game.ScaleWithDpi(gameWindowSizeWidth), Client.Game.ScaleWithDpi(gameWindowSizeHeight));
-
-                    Point n = vp.ResizeGameWindow(s);
+                    Point n = vp.ResizeViewport(new Point(gameWindowSizeWidth, gameWindowSizeHeight));
 
                     _gameWindowWidth.SetText(n.X.ToString());
                     _gameWindowHeight.SetText(n.Y.ToString());
@@ -4173,19 +4169,23 @@ namespace ClassicUO.Game.UI.Gumps
                 {
                     if (vp != null)
                     {
-                        var size = new Point(Client.Game.Window.ClientBounds.Width, Client.Game.Window.ClientBounds.Height);
-                        n = vp.ResizeGameWindow(size);
+                        // remember the windowed viewport so turning full size off restores it
+                        _currentProfile.GameWindowWindowedPosition = vp.Location;
+                        _currentProfile.GameWindowWindowedSize = new Point(vp.Width - WorldViewportGump.BORDER_WIDTH * 2, vp.Height - WorldViewportGump.BORDER_WIDTH * 2);
+                        n = vp.ResizeViewport(new Point(Client.Game.ClientBounds.Width, Client.Game.ClientBounds.Height));
                         vp.SetGameWindowPosition(new Point(-5, -5));
                         _currentProfile.GameWindowPosition = vp.Location;
+                        loc = vp.Location;
                     }
                 }
                 else
                 {
                     if (vp != null)
                     {
-                        n = vp.ResizeGameWindow(new Point(600, 480));
-                        vp.SetGameWindowPosition(new Point(20, 20));
+                        n = vp.ResizeViewport(_currentProfile.GameWindowWindowedSize);
+                        vp.SetGameWindowPosition(_currentProfile.GameWindowWindowedPosition);
                         _currentProfile.GameWindowPosition = vp.Location;
+                        loc = vp.Location;
                     }
                 }
 
@@ -4485,7 +4485,7 @@ namespace ClassicUO.Game.UI.Gumps
         }
 
 #if CUO_DEVTOOLS
-        // CLEANUP(release): driver command "optionsdrop" (the Options screenshot job): opens the World renderer dropdown
+        // driver command "optionsdrop" (the Options screenshot job): opens the World renderer dropdown
         internal void OpenWorldRendererListForDriver() => _worldRenderer.InvokeMouseUp(new Microsoft.Xna.Framework.Point(_worldRenderer.ScreenCoordinateX + 1, _worldRenderer.ScreenCoordinateY + 1), MouseButtonType.Left);
 #endif
 
@@ -4504,34 +4504,8 @@ namespace ClassicUO.Game.UI.Gumps
             float layerDepth = layerDepthRef;
             Vector3 hueVector = ShaderHueTranslator.GetHueVector(0);
 
-            renderLists.AddGumpNoAtlas(batcher =>
-            {
-                batcher.Draw
-                (
-                    LogoTexture,
-                    new Rectangle
-                    (
-                        x + 190,
-                        y + 20,
-                        WIDTH - 250,
-                        400
-                    ),
-                    hueVector,
-                    layerDepth
-                );
-
-                batcher.DrawRectangle
-                (
-                    SolidColorTextureCache.GetTexture(Color.Gray),
-                    x,
-                    y,
-                    Width,
-                    Height,
-                    hueVector,
-                    layerDepth
-                );
-                return true;
-            });
+            renderLists.AddGumpNoAtlas(GumpCommand.SpriteStretched(LogoTexture, new Rectangle(x + 190, y + 20, WIDTH - 250, 400), hueVector, layerDepth));
+            renderLists.AddGumpNoAtlas(GumpCommand.Outline(SolidColorTextureCache.GetTexture(Color.Gray), x, y, Width, Height, hueVector, layerDepth));
 
             return base.AddToRenderLists(renderLists, x, y, ref layerDepthRef);
         }
@@ -4586,6 +4560,8 @@ namespace ClassicUO.Game.UI.Gumps
 
             return elem;
         }
+
+        private static string PresentModeText() => ClassicUO.Loop.PresentModeRule.OptionsSuffix(Client.Game.PresentMode);
 
         private Label AddLabel(ScrollArea area, string text, int x, int y)
         {
@@ -4916,7 +4892,7 @@ namespace ClassicUO.Game.UI.Gumps
             }
         }
 
-        private class InputField : Control
+        private class InputField : Control, IGumpDeferredDraw
         {
             private readonly StbTextBox _textbox;
 
@@ -4967,18 +4943,24 @@ namespace ClassicUO.Game.UI.Gumps
             public override bool AddToRenderLists(RenderLists renderLists, int x, int y, ref float layerDepthRef)
             {
                 float layerDepth = layerDepthRef;
-                renderLists.AddGumpNoAtlas(batcher =>
-                {
-                    if (batcher.ClipBegin(x, y, Width, Height))
-                    {
-                        RenderLists childRenderLists = new();
-                        base.AddToRenderLists(childRenderLists, x, y, ref layerDepth);
+                renderLists.AddGumpNoAtlas(GumpCommand.Deferred(this, x, y, layerDepth));
+                return true;
+            }
 
-                        childRenderLists.DrawRenderLists(batcher, sbyte.MaxValue);
-                        batcher.ClipEnd();
-                    }
-                    return true;
-                });
+            private RenderLists _childRenderLists;
+
+            bool IGumpDeferredDraw.DrawDeferred(UltimaBatcher2D batcher, int x, int y, float layerDepth, int arg)
+            {
+                if (batcher.ClipBegin(x, y, Width, Height))
+                {
+                    RenderLists childRenderLists = _childRenderLists ??= new RenderLists();
+                    childRenderLists.Clear();
+                    base.AddToRenderLists(childRenderLists, x, y, ref layerDepth);
+
+                    childRenderLists.DrawRenderLists(batcher, sbyte.MaxValue);
+                    childRenderLists.Clear();
+                    batcher.ClipEnd();
+                }
                 return true;
             }
 

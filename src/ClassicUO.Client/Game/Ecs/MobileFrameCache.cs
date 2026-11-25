@@ -36,10 +36,15 @@ namespace ClassicUO.Game
             public ushort Body, Graphic, X, Y;
             public byte ServerGroup, Facing, Frame, Season;
             public sbyte Z;
+            // wet_surface_depth (Scenes.WetSurfaceDepth.KeySubmerged): the strips' depths the recorded draws carry
+            public bool Submerged;
             public Chunk Tile;
+            // mobile_wall_order (Scenes.MobileWallOrder.Resolve): the version of the scan whose walls cap the recorded strips'
+            // depths (0: none)
+            public uint WallVersion;
 
             public bool Equals(SelectKey o) =>
-                Flags == o.Flags && NextFrameTime == o.NextFrameTime && TileVersion == o.TileVersion && Body == o.Body && Graphic == o.Graphic &&
+                Submerged == o.Submerged && WallVersion == o.WallVersion && Flags == o.Flags && NextFrameTime == o.NextFrameTime && TileVersion == o.TileVersion && Body == o.Body && Graphic == o.Graphic &&
                 EquipVersion == o.EquipVersion && X == o.X && Y == o.Y && ServerGroup == o.ServerGroup && Facing == o.Facing && Frame == o.Frame &&
                 Season == o.Season && Z == o.Z && ReferenceEquals(Tile, o.Tile);
 
@@ -47,6 +52,21 @@ namespace ClassicUO.Game
 
             public override int GetHashCode() => (int)(NextFrameTime ^ (uint)Flags ^ ((uint)X << 16 | Y));
         }
+
+        // wet_surface_depth: the last tile scan (Scenes.WetSurfaceDepth.KeySubmerged), by position and tile content, and the
+        // key-mode rule's result for this frame's selection (MobileSpriteExtract's strips)
+        public bool WetValid, WetUnder;
+        public ushort WetX, WetY;
+        public sbyte WetZ;
+        public int WetSurfaceZ;
+        public uint WetVersion;
+        public Chunk WetChunk;
+        public bool Submerged;
+
+        // mobile_wall_order: this frame's scan (Scenes.MobileWallOrder.Resolve; its version is part of the select key) and the
+        // inputs it was made from; MobileSpriteExtract caps the strips with it
+        public Scenes.MobileWallOrder.Scan Wall = Scenes.MobileWallOrder.Scan.Empty;
+        public Scenes.MobileWallOrder.ScanCache WallCache;
 
         // selection
         public bool SelectValid;
@@ -62,8 +82,44 @@ namespace ClassicUO.Game
         public PackSet Pack;
         // clip-2: recorded with depth_model on (the instances carry the composite anchor, SpriteInstance.GeoMobile)
         public bool Geo;
+        // mobile_strip_order: recorded with the near rows split (MobileStripOrder)
+        public bool Strip;
         public Entry[] Entries = new Entry[8];
         public int Count;
+
+        /// <summary>The look hold: Time.Ticks of the first frame that kept drawing the recorded look because the
+        /// new one was not loaded (0: not holding; LookPrefetch.HoldMaxMs bounds it).</summary>
+        public uint HoldSince;
+
+        /// <summary>The look hold: the hold that started at <see cref="HoldSince"/> reached
+        /// LookPrefetch.HoldMaxMs (the new look draws as far as it is loaded until it completes).</summary>
+        public bool HoldCapped;
+
+        /// <summary>asset_prefetch_on_packet: the mobile was drawn with its whole look loaded at least once (no first-sight
+        /// wait after that).</summary>
+        public bool EverComplete;
+
+        /// <summary>asset_prefetch_on_packet: Time.Ticks of the first frame the mobile would have been drawn with layers
+        /// missing and no complete look before (0: none); it is drawn as nothing until its look is loaded, at most
+        /// LookPrefetch.FirstSightMaxMs, then as far as it is loaded (<see cref="FirstSightCapped"/>).</summary>
+        public uint FirstSightSince;
+
+        public bool FirstSightCapped;
+
+        /// <summary>CUO_LOOK_PREFETCH_CHECK: the Gpu recording was made with animation pages missing (1: a complete look
+        /// existed before; 2: first sight); 0 once they are all resident.</summary>
+        public byte EmitIncomplete;
+
+#if CUO_DEVTOOLS
+        /// <summary>CUO_LOOK_PREFETCH_CHECK: the frame (LookPrefetch.DrawSeq) of this mobile's last draw, and whether that
+        /// draw drew its whole look (no layer missing, not held, not waiting for first sight): the checker's completeness
+        /// test, so it agrees with the draw (p4/p5: recomputing the look counted covered layers and other groups).</summary>
+        public uint CheckDrawSeq;
+        public bool CheckDrawComplete;
+
+        /// <summary>CUO_LOOK_PREFETCH_CHECK: that draw replayed the previous look (a look hold).</summary>
+        public bool CheckDrawHeld;
+#endif
 
         /// <summary>An instance relative to the draw origin; depth = Kind == 0 ? baseDepth : (baseDepth + 1f) + Add, as
         /// MobileSpriteExtract writes it.</summary>
@@ -137,9 +193,126 @@ namespace ClassicUO.Game
             }
         }
 
+        // A mobile leaving range returns its cache (Mobile.Destroy) and the next mobile coming into range takes it, with the
+        // arrays it grew to, instead of a new cache and its arrays per mobile (~0.3-0.5 MB per 15 s of walking through a crowd).
+        // At most MAX_POOLED caches are kept, so about 32 * 2 KB per client.
+        private const int MAX_POOLED = 32;
+        private static readonly System.Collections.Generic.Stack<MobileFrameCache> _pool = new System.Collections.Generic.Stack<MobileFrameCache>();
+
+        /// <summary>Stats line ([objpools]): caches pooled now, rents that allocated, returns left out (pool full).</summary>
+        public static int PoolCount => _pool.Count;
+        public const int PoolMax = MAX_POOLED;
+        public static long PoolMisses, PoolDropped;
+
+        internal static MobileFrameCache Rent()
+        {
+            MobileFrameCache c = null;
+
+            lock (_pool)
+            {
+                if (_pool.Count != 0)
+                {
+                    c = _pool.Pop();
+                }
+            }
+
+            if (c == null)
+            {
+                c = new MobileFrameCache();
+                PoolMisses++;
+            }
+#if CUO_DEVTOOLS
+            c.InPool = false;
+#endif
+            return c;
+        }
+
+#if CUO_DEVTOOLS
+        // CUO_DEVTOOLS guards for the pool: a cache returned while already pooled, and a cache read for a mobile other than
+        // the one that rented it. Both are counted in the [mobile-cache-check] summary.
+        public bool InPool;
+        public uint OwnerSerial;
+        public static long DoubleReturns, OwnerMismatches;
+
+        internal void CheckOwner(uint serial)
+        {
+            if (OwnerSerial == 0)
+            {
+                OwnerSerial = serial;
+            }
+            else if ((OwnerSerial & 0x7FFFFFFF) != (serial & 0x7FFFFFFF))
+            {
+                // The death packet re-keys a dying mobile to serial | 0x80000000 (WorldWriter.RekeyDeadMobile): same
+                // Mobile, same cache, not a mismatch.
+                OwnerMismatches++;
+                ClassicUO.Utility.Logging.Log.Warn($"[mobile-cache-check] frame cache of 0x{OwnerSerial:X8} used by 0x{serial:X8}");
+                OwnerSerial = serial;
+            }
+        }
+#endif
+
+        internal static bool Return(MobileFrameCache cache)
+        {
+#if CUO_DEVTOOLS
+            if (cache.InPool)
+            {
+                DoubleReturns++;
+                ClassicUO.Utility.Logging.Log.Warn("[mobile-cache-check] frame cache returned while already in the pool");
+                return false;
+            }
+#endif
+
+            cache.Reset();
+
+            lock (_pool)
+            {
+                if (_pool.Count < MAX_POOLED)
+                {
+#if CUO_DEVTOOLS
+                    cache.InPool = true;
+#endif
+                    _pool.Push(cache);
+
+                    return true;
+                }
+            }
+
+            PoolDropped++;
+
+            return false;
+        }
+
+        // What a rented cache must look like: nothing valid, nothing counted, no references to the previous mobile.
+        internal void Reset()
+        {
+#if CUO_DEVTOOLS
+            OwnerSerial = 0;
+#endif
+            Invalidate();
+            Count = 0;
+            LightCount = 0;
+            LegacyCount = 0;
+            LegacyLightCount = 0;
+            HoldSince = 0;
+            EmitIncomplete = 0;
+#if CUO_DEVTOOLS
+            CheckDrawSeq = 0;
+            CheckDrawComplete = false;
+#endif
+            Pack = null;
+            LegacySource = null;
+            Key = default;
+            Selected = default;
+            WetChunk = null;
+            Submerged = false;
+            Scenes.MobileWallOrder.Forget(this);
+            Array.Clear(LegacyEntries);
+        }
+
         public void Invalidate()
         {
             SelectValid = false;
+            WetValid = false;
             EmitValid = false;
             AbsValid = false;
             LegacyValid = false;

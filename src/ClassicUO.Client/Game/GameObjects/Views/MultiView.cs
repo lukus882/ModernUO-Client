@@ -31,6 +31,20 @@ namespace ClassicUO.Game.GameObjects
             return r;
         }
 
+        /// <summary>Where Draw draws the piece anchored at (x, y): moved by its render offset (a moving boat); light_occlusion's
+        /// masks use it too.</summary>
+        internal void DrawPosition(ref int x, ref int y)
+        {
+            x += (int)Offset.X;
+            y += (int)(Offset.Y + Offset.Z);
+        }
+
+        /// <summary>Draw skips the piece (a custom house component ignored in render).</summary>
+        internal bool IgnoredInRender => (State & CUSTOM_HOUSE_MULTI_OBJECT_FLAGS.CHMOF_IGNORE_IN_RENDER) != 0;
+
+        /// <summary>The alpha Draw gives the piece: 192 for a custom house component drawn transparent, else AlphaHue.</summary>
+        internal byte DrawnAlpha => (State & CUSTOM_HOUSE_MULTI_OBJECT_FLAGS.CHMOF_TRANSPARENT) != 0 ? (byte)192 : AlphaHue;
+
         public override bool Draw(UltimaBatcher2D batcher, int posX, int posY, float depth)
         {
             if (!AllowedToDraw || IsDestroyed)
@@ -88,15 +102,9 @@ namespace ClassicUO.Game.GameObjects
                 hueVec.Z *= 0.5f;
             }
 
-            posX += (int)Offset.X;
-            posY += (int)(Offset.Y + Offset.Z);
+            DrawPosition(ref posX, ref posY);
 
             DrawStaticAnimated(batcher, graphic, posX, posY, hueVec, false, depth);
-
-            if (ItemData.IsLight && !InChunkMesh)
-            {
-                Client.Game.GetScene<GameScene>().AddLight(this, this, posX + 22, posY + 22);
-            }
 
             return true;
         }
@@ -121,19 +129,8 @@ namespace ClassicUO.Game.GameObjects
             {
                 Point anchor = RealScreenPosition;
                 Point mouse = SelectedObject.TranslatedMousePositionByViewport;
-                bool reject = Scenes.PickBox.Rejects(mouse.X - (anchor.X + (int)Offset.X), mouse.Y - (anchor.Y + (int)(Offset.Y + Offset.Z)));
 
-#if CUO_DEVTOOLS
-                if (Scenes.PickBox.Checking)
-                {
-                    bool hit = FullPick();
-                    Scenes.PickBox.Judge(Scenes.PickBox.Kind.Multi, this, Graphic, reject, hit);
-
-                    return hit && !(reject && Scenes.PickBox.RejectOn);
-                }
-#endif
-
-                if (reject)
+                if (Scenes.PickBox.Rejects(mouse.X - (anchor.X + (int)Offset.X), mouse.Y - (anchor.Y + (int)(Offset.Y + Offset.Z))))
                 {
                     return false;
                 }
@@ -142,7 +139,7 @@ namespace ClassicUO.Game.GameObjects
             return FullPick();
         }
 
-        // the pick test before pick_early_reject
+        // the pick test after the early reject
         private bool FullPick()
         {
             if (

@@ -1,10 +1,10 @@
 # Pack format 1.x
 
-This document specifies the asset pack that the ModernUO client loads instead of the UO client's MUL and UOP files. The converter (`poc/Uo.Converter`) writes packs, and `poc/Uo.Pack` holds the structs, readers and writers that both sides share; the client's loaders are in `src/ClassicUO.Assets/`. Where this text and the code disagree, the code wins. Related pages: [data-formats.md](data-formats.md) (source formats), [bodies.md](bodies.md) (body import choices), [layer-rules.md](layer-rules.md) (`layerrules.bin`), [runbook.md](runbook.md) (converting and running).
+This document specifies the asset pack that the ModernUO client loads instead of the UO client's MUL and UOP files. The converter (`tools/Uo.Converter`) writes packs, and `src/Uo.Pack` holds the structs, readers and writers that both sides share; the client's loaders are in `src/ClassicUO.Assets/`. Where this text and the code disagree, the code wins. Related pages: [data-formats.md](data-formats.md) (source formats), [bodies.md](bodies.md) (body import choices), [layer-rules.md](layer-rules.md) (`layerrules.bin`), [runbook.md](runbook.md) (converting and running).
 
 For every content type described here, the client reads only the pack. MUL and UOP stay only for the content listed in "Not in the pack". The client never reads a patch format. `verdata.mul` is not imported: shard owners merge it into the base files before converting. The converter merges the legacy map patches (`mapdif*`, `mapdifl*`, `stadif*`, `stadifi*`, `stadifl*`) into the maps at import. The `map*x`, `statics*x` and `staidx*x` files are not read; a shard that wants them renames them to the regular names before converting.
 
-The format version is 1. `FileHeader.version` and the manifest `version` are both 1. The tile data layout (magic `TILE`) was introduced in revision 1.1, and `skills.bin` in revision 1.2. Revisions are marked by required files, not by the version number: a client accepts only packs that contain a `TILE` `tiledata.bin` and a `skills.bin`.
+The format version is 1. `FileHeader.version` and the manifest `version` are both 1. The tile data layout (magic `TILE`) was introduced in revision 1.1, `skills.bin` in revision 1.2, and zstd in place of Brotli in revision 1.6. Revisions are marked by required files and codecs, not by the version number: a client accepts only packs that contain a `TILE` `tiledata.bin` and a `skills.bin`, and refuses any Brotli file or record (see "Compression").
 
 ## Conventions
 
@@ -27,6 +27,7 @@ The format version is 1. `FileHeader.version` and the manifest `version` are bot
   tileart.bin              paperdoll appearances from tileart.uop (TART)
   equipconv.bin            Equipconv.def (EQCV)
   layerrules.bin           equipment layering rules (LAYR); optional, see layer-rules.md
+  lightclass.bin           light shape classes: surface glow or radial (LCLS); optional
   skills.bin               skills.mul + Skills.idx: a string-list store (SKLS); required since revision 1.2
   skillgrp.bin             skillgrp.mul: group names and per-skill group numbers (SKGR); optional
   multimap.bin             Multimap.rle and facet0*.mul: a record store of their RLE streams (MMAP); optional
@@ -87,6 +88,7 @@ Every binary file starts with a 16-byte `FileHeader`:
 | `TART` 0x54524154 | tileart.bin |
 | `EQCV` 0x56435145 | equipconv.bin |
 | `LAYR` 0x5259414C | layerrules.bin (optional) |
+| `LCLS` 0x534C434C | lightclass.bin (optional) |
 | `ANIM` 0x4D494E41 | anim/anim.bin |
 | `APAL` 0x4C415041 | anim/palettes.bin |
 | `ANDT` 0x54444E41 | anim/animdata.bin |
@@ -111,11 +113,22 @@ Retired magics:
 
 Compression is chosen per file. Readers accept any mix of kinds in one pack, and raw is always valid for any file. A shard may ship a fully raw pack for binary delta patching, since the manifest's sha256 identifies changed files.
 
+The codec is pack data: a file names it through its kind, a record store record through its `codec` field (see "Record stores"). Every reader decodes through one seam, `Uo.Pack.PackCodec` (`src/Uo.Pack/PackCodec.cs`): it maps a kind to a codec (`OfFileKind`), checks a codec (`Check`), bounds a stored size (`MaxStoredBytes`) and hands out an `IPackDecoder` per worker (`Create`) or per thread (`ForThread`). Loaders do not branch on codecs.
+
+| Codec | Value | Meaning |
+|---|---|---|
+| raw | 0 | the bytes as is |
+| Brotli | 1 | retired in revision 1.6; readers refuse it |
+| zstd | 2 | one zstd frame (RFC 8878), level 19 in the ship profile, no dictionary, with the content size in the frame header; no content checksum in the ship profile (a frame may carry one, written by `--zstd-checksum`, and zstd then verifies it on decode) |
+
+A zstd frame is decoded in one pass straight into a destination of exactly its decoded size, which the format always knows (the chunk length, or the record's `rawBytes`). Readers cap the frame window at 2^23 (`PackCodec.ZstdMaxWindowLog`); the converter writes windows of at most 2^22, which zstd shrinks to the unit's size. A decoder context is about 80 KiB of native memory and is reused, so a decode allocates nothing.
+
 In every kind, the logical payload is the bytes a raw file has after its `FileHeader`.
 
 - **Kind 0, raw.** The payload follows the header as is.
-- **Kind 1, Brotli.** The payload is one Brotli stream (quality 5).
-- **Kind 2, chunked Brotli.** The payload is split into fixed-size chunks that compress independently, so several workers can decode one file and a reader can decode chunk 0 alone to get the leading headers:
+- **Kind 1, Brotli (retired in 1.6).** The payload was one Brotli stream. Readers refuse it with a "convert again" error.
+- **Kind 2, chunked Brotli (retired in 1.6).** Kind 3's layout with Brotli chunks. Readers refuse it with a "convert again" error.
+- **Kind 3, chunked zstd.** The payload is split into fixed-size chunks that compress independently, so several workers can decode one file and a reader can decode chunk 0 alone to get the leading headers:
 
   | Field | Type | Meaning |
   |---|---|---|
@@ -123,11 +136,13 @@ In every kind, the logical payload is the bytes a raw file has after its `FileHe
   | logicalBytes | u64 | uncompressed payload size |
   | chunkCount | u32 | `ceil(logicalBytes / chunkBytes)` |
   | compressedSize | u32[chunkCount] | compressed size of each chunk; chunk offsets are prefix sums from the end of this table |
-  | chunks | bytes | chunk `i` is an independent Brotli stream (quality 5, window 22) that decodes to logical bytes `[i*chunkBytes, (i+1)*chunkBytes)` |
+  | chunks | bytes | chunk `i` is an independent zstd frame that decodes to logical bytes `[i*chunkBytes, (i+1)*chunkBytes)` |
 
-  Decode each chunk straight into the destination buffer at its logical offset. Chunk 0 always contains the `PageHeader` (and for regions the `RegionHeader` and offset table). `Uo.Pack` provides `ChunkedBrotli.Decode` (single thread, in memory), `ChunkedBrotliStream` (sequential) and `ChunkedBrotliDecoder` (persistent worker pool, used by `AtlasPage.Read(path, span, decoder)`).
+  A reader checks that `chunkBytes` is 1..2^30, `logicalBytes` below 2^31 and `chunkCount = ceil(logicalBytes / chunkBytes)` (`ChunkedFile.Check`), and that a chunk's stored size is within the codec's bound before reading it. Decode each chunk straight into the destination buffer at its logical offset. Chunk 0 always contains the `PageHeader` (and for regions the `RegionHeader` and offset table). `Uo.Pack` provides `ChunkedFile.Decode` (single thread, in memory), `ChunkedStream` (sequential) and `ChunkedDecoder` (persistent worker pool, a decoder per worker, used by `AtlasPage.Read(path, span, decoder)`).
 
-Only pages and regions are compressed as whole files; all other files are Kind 0. Record stores (gumps, fonts, cliloc, sounds, music) are Kind 0 files whose records are compressed one by one (see "Record stores"). Which kind pages and regions use is a profile choice (see "Ship profile").
+Only pages and regions are compressed as whole files; all other files are Kind 0. Pages use 1 MiB chunks; a region is one chunk (`chunkBytes = logicalBytes`), since a region decodes on one worker anyway and one frame compresses better. Record stores (gumps, fonts, cliloc, sounds, music) are Kind 0 files whose records are compressed one by one (see "Record stores"). Which kind pages and regions use is a profile choice (see "Ship profile").
+
+**Older packs.** A client refuses a pack with Brotli content: `PackAssets.Open` reads `art/page_0000.bin`'s kind at startup, and every reader (pages, regions, record stores) refuses kinds 1 and 2 and codec 1, each with the message "... comes from a pack revision older than 1.6, which this client no longer reads. Convert the client again with Uo.Converter." The converter refuses to extend (`--only`) a Brotli pack the same way.
 
 ## Atlas pages (`page_NNNN.bin`)
 
@@ -204,7 +219,7 @@ Logical payload:
    - staticCount u16, pad u16;
    - `StaticCell[staticCount]`: graphic u16, x u8, y u8 (0..7), z i8, pad u8, hue u16.
 
-Statics with graphic 0 or 0xFFFF, or x or y above 7, are dropped (as ClassicUO's `Chunk.Load` does). For Kind 1 and 2, the simplest reader rebuilds the logical file (header plus decoded payload) and parses it as Kind 0 (`RegionFile.Parse`, `RegionFile.Decompress`).
+Statics with graphic 0 or 0xFFFF, or x or y above 7, are dropped (as ClassicUO's `Chunk.Load` does). For Kind 3, the simplest reader rebuilds the logical file (header plus decoded payload) and parses it as Kind 0 (`RegionFile.Parse`, `RegionFile.Decompress`).
 
 The data is semantic: the renderer bakes per-chunk instance buffers on worker threads, and walkability and collision stay available for client-side prediction. An UltimaLive update replaces one block record in memory and re-bakes that chunk.
 
@@ -212,7 +227,7 @@ The data is semantic: the renderer bakes per-chunk instance buffers on worker th
 
 ### `tiledata.bin`
 
-The pack's only tile data file. `FileHeader` (magic `TILE`, Kind 0), `landCount i32`, `staticCount i32`, `nameBytes i32`, `LandTileInfo[landCount]`, `StaticTileInfo[staticCount]`, then `nameBytes` of UTF-8 name table (`TileDataFile`, `poc/Uo.Pack/PackTables.cs`).
+The pack's only tile data file. `FileHeader` (magic `TILE`, Kind 0), `landCount i32`, `staticCount i32`, `nameBytes i32`, `LandTileInfo[landCount]`, `StaticTileInfo[staticCount]`, then `nameBytes` of UTF-8 name table (`TileDataFile`, `src/Uo.Pack/PackTables.cs`).
 
 **Standardized counts.** Every pack has exactly `landCount` = 0x4000 and `staticCount` = 0x10000, whatever the source install (`PackConst.LandTileCount`, `PackConst.StaticTileCount`). A pre-7.0.9 install has only 0x4000 statics; the converter pads the rest with empty entries (no name, no flags, every field 0), and their `packFlags` come from the same rules as a modern install's empty entries. Any u16 graphic a server sends therefore indexes inside the table, and the client needs no bounds check per site. A source with more entries than the format holds is refused, not truncated. The writer and the reader both require the exact counts.
 
@@ -243,7 +258,7 @@ The pack's only tile data file. `FileHeader` (magic `TILE`, Kind 0), `landCount 
 
 ### NoDraw flags (`TilePackFlags`, in `packFlags`)
 
-ClassicUO used to hide some tiles in code rather than with tiledata flags. The converter (`poc/Uo.Converter/TileRules.cs`, the only code that knows these rules) evaluates that code once and stores the result. Clients and the renderer read only the flags (`Uo.Pack.TileDraw`), so a shard admin hides or shows a tile by editing its flag, with no code change.
+ClassicUO used to hide some tiles in code rather than with tiledata flags. The converter (`tools/Uo.Converter/TileRules.cs`, the only code that knows these rules) evaluates that code once and stores the result. Clients and the renderer read only the flags (`Uo.Pack.TileDraw`), so a shard admin hides or shows a tile by editing its flag, with no code change.
 
 | Bit | Name | Meaning |
 |---|---|---|
@@ -398,9 +413,21 @@ At runtime, an equipped item on body `body` with animId `graphic` is drawn as `n
 
 ClassicUO's hard-coded equipment layering (the draw order, the cloak move by facing, the covering rules and the gargoyle remaps) as data: magic `LAYR`, a `LayerRulesHeader` of six i32 counts, then body groups, base draw-order tables, rules, conditions and ranges. The converter writes it from `Uo.Pack.LayerRulesDefault.Create()`, or from a JSON file given with `--layer-rules` (stage `layers`, no install data), and a client whose pack has no such file uses the same `Create()`. The client reads it while the `ecs_layer_rules` setting is on (the default). The full layout, the evaluation rules, the setting and the checker are in [layer-rules.md](layer-rules.md).
 
+### `lightclass.bin` (optional)
+
+`FileHeader` (magic `LCLS`, Kind 0), `count i32` (at most 256), then `u8 class[count]`, index = light id (the tiledata light id, the same index as `lights.bin`). Classes: 0 unlisted, 1 radial, 2 surface (`Uo.Pack.LightClass`, reader and writer `Uo.Pack.LightClassFile`, `src/Uo.Pack/LightClasses.cs`). The reader checks the magic, version, Kind 0, the count, the file length and every class value.
+
+- A **surface** glow is light thrown onto a surface: a lit window's beam on the floor, a window pane's own glow. With the client switch `light_alpha_fade` on, it is drawn at its emitter's drawn alpha (circle of transparency, roof fade), so a hidden wall leaves no glow.
+- A **radial** glow surrounds its source (lamps, torches, wall torches, sconces, candles, braziers, fireplaces, ovens, moongates). It keeps full light whatever happens to its emitter's sprite.
+- An **unlisted** shape (not in the table, or a pack without the file) is decided by the emitter: a surface glow when its tiledata has the Wall or Window flag, else radial.
+
+Stage `lightclass` of `tools/Uo.Converter` writes the file. It reads nothing from the install. By default it writes `LightClassFile.Seed()`, the classes of the standard `light.mul` shapes 0..55 (surface: 3, 4, 22..28, 37..42, 44..46; radial: every other standard shape, including 0, whose tiledata users are sconces, fire columns and runes; 43 and 56..255 unlisted). A shard with its own light shapes gives `--light-classes <file.json>`; `--export-light-classes <file.json>` writes the seed as a starting point. The JSON is `{ "lightClasses": 1, "surface": [ids], "radial": [ids] }`; unknown keys, ids outside 0..255 and an id in both lists are refused. The verify step compares the file with the run's JSON, or with the seed, and prints `EXACT` or fails with `MISMATCH`; a pack without the file passes (it is optional).
+
+A client whose pack has no `lightclass.bin` loads it as before; every shape is then unlisted. There is no built-in table in the client: the seed lives only in the converter's output.
+
 ## Skills, skill groups, multimap, string dictionary
 
-The last binary files the client read from the UO folder. `skills.bin` is required: every supported install, from 4.0.11c on, has skills.mul and Skills.idx, so the converter fails without them and the client refuses a pack without `skills.bin`. The others are optional: the converter writes one only when the install has the source file (a stale copy from an earlier run is removed), and a client whose pack lacks it behaves as it did without the file. Reader and writer: `poc/Uo.Pack/MiscData.cs`.
+The last binary files the client read from the UO folder. `skills.bin` is required: every supported install, from 4.0.11c on, has skills.mul and Skills.idx, so the converter fails without them and the client refuses a pack without `skills.bin`. The others are optional: the converter writes one only when the install has the source file (a stale copy from an earlier run is removed), and a client whose pack lacks it behaves as it did without the file. Reader and writer: `src/Uo.Pack/MiscData.cs`.
 
 A **string-list store** is a record store (below) with exactly one slot, whose record is: count u32, blobBytes u32, `StringListRecord[count]` (8 bytes: value u32, end u32), then the UTF-8 blob; entry `i`'s text is `blob[end[i-1] .. end[i])`. The reader caps it at 2^20 entries and 64 MiB of text and requires `8 + 8*count + blobBytes` to equal the record's raw size, with ends that never decrease or pass the blob.
 
@@ -408,8 +435,8 @@ A **string-list store** is a record store (below) with exactly one slot, whose r
 |---|---|---|
 | `skills.bin` | `SKLS` | String-list store, record raw. One entry per skill in the client's order (Skills.idx entries with a positive length, in index order); value bit 0 = the skill has a use button. Required (revision 1.2). |
 | `skillgrp.bin` | `SKGR` | Not a store: `FileHeader`, nameCount u32, assignmentCount u32, blobBytes u32, u32 nameEnd[nameCount], i32 assignment[assignmentCount], UTF-8 blob. The names are skillgrp.mul's groups 1..count−1 (ASCII or, after a −1 marker, UTF-16 in the file); the assignments are the file's trailing i32 group numbers, unchecked. The client builds the groups from them as it built them from the file: group 0 is its own "Miscellaneous", a number past the last group skips the entry, a negative one makes it use its built-in groups. A skillgrp.mul the client could not read (count 0 or negative, a name or number past the end of the file) gets no table, so the client uses the built-in groups as before. |
-| `multimap.bin` | `MMAP` | Record store, 1..256 slots. Slot 0 is Multimap.rle; slot 1 + n is the n-th facet0*.mul file in ordinal path order (the order the client indexed them, so a missing facet02.mul shifts the later ones). Records are the files' bytes, raw up to 16 KiB, else Brotli (quality 9), at most 64 MiB decoded each (`MiscConst.MaxMultiMapRecordBytes`; the stock facet01.mul is 12 MB): the converter refuses a larger file, and the client refuses a record that declares more before allocating. The client decodes a record when the server asks for a map (packets 0x90/0xF5) and keeps nothing; a facet image needs slot 0, as before. |
-| `text/stringdict.bin` | `STRD` | String-list store, record Brotli. string_dictionary.uop's strings in index order, value 0. Absent for installs without the file (pre-UOP). |
+| `multimap.bin` | `MMAP` | Record store, 1..256 slots. Slot 0 is Multimap.rle; slot 1 + n is the n-th facet0*.mul file in ordinal path order (the order the client indexed them, so a missing facet02.mul shifts the later ones). Records are the files' bytes, raw up to 16 KiB, else zstd, at most 64 MiB decoded each (`MiscConst.MaxMultiMapRecordBytes`; the stock facet01.mul is 12 MB): the converter refuses a larger file, and the client refuses a record that declares more before allocating. The client decodes a record when the server asks for a map (packets 0x90/0xF5) and keeps nothing; a facet image needs slot 0, as before. |
+| `text/stringdict.bin` | `STRD` | String-list store, record zstd. string_dictionary.uop's strings in index order, value 0. Absent for installs without the file (pre-UOP). |
 
 ## Loose text files (`loose/`)
 
@@ -417,7 +444,7 @@ Text and def files shards edit by hand are copied byte for byte into `loose/` un
 
 ## Record stores
 
-Content that the client reads one item at a time, and that the GPU does not sample from pack pages, goes into a record store: one Kind 0 file per content type, read by offset through one file handle kept open. Gumps, ASCII fonts, unicode fonts, cliloc, sound effects, music, the multimap and the string lists use it, each with its own magic, slot argument and record meta. Reader and writer: `Uo.Pack.RecordStore`, `RecordStoreWriter` (`poc/Uo.Pack/RecordStore.cs`).
+Content that the client reads one item at a time, and that the GPU does not sample from pack pages, goes into a record store: one Kind 0 file per content type, read by offset through one file handle kept open. Gumps, ASCII fonts, unicode fonts, cliloc, sound effects, music, the multimap and the string lists use it, each with its own magic, slot argument and record meta. Reader and writer: `Uo.Pack.RecordStore`, `RecordStoreWriter` (`src/Uo.Pack/RecordStore.cs`).
 
 | Part | Layout |
 |---|---|
@@ -428,32 +455,32 @@ Content that the client reads one item at a time, and that the GPU does not samp
 | payloads | back to back, each decodable on its own |
 
 - Slot `i` is id `i`. Several ids may share one record (aliases, identical content).
-- Codec 0: the payload as is (`storedBytes = rawBytes`). Codec 1: one Brotli stream (window 22) that decodes to `rawBytes` bytes. Readers reject other codecs.
+- Codec 0: the payload as is (`storedBytes = rawBytes`). Codec 2: one zstd frame that decodes to `rawBytes` bytes. Codec 1 (Brotli) is retired: a store with such a record is refused with the convert-again message. Readers reject other codecs. A writer keeps a record raw when zstd does not make it smaller (`RecordStoreWriter.EncodeOrRaw`).
 - A reader reads the header, the slot table and the record table once. Because a shard ships the pack, the reader treats it as untrusted (`RecordStore.Open`):
   - before allocating the tables it checks that they fit in the file (`slotCount` at most 2^24, `recordCount` at most `slotCount`, the tables end at or before the file's end);
   - every slot points into the record table;
   - every payload lies in the payload area: `payloadStart <= offset <= fileLength` and `storedBytes <= fileLength - offset` (no wrap-around);
-  - codec 0 has `storedBytes = rawBytes`; other codecs are rejected.
+  - codec 0 has `storedBytes = rawBytes`; codecs other than 0 and 2 are rejected (codec 1 with the convert-again message).
 
   A failure rejects the whole file. A content type whose slot count is fixed passes its bounds to `Open`, which checks them before allocating the tables. The content type then checks its own meta. A record is one positional read plus its decode, from any thread, into the caller's buffer.
 - There is no whole-file compression and there are no per-record files: a store is read by offset, and a record decodes alone.
 
 ## Gumps (`gumps/gumps.bin`)
 
-A record store with magic `GUMP` holding every gump id the client's `GumpsLoader` resolves, with `gump.def` and loose `Gumps/*.gump` files already applied. The client reads gumps only from here when the file exists (`GumpsLoader.FromPack`); without it, it reads gumpart MUL/UOP. `CUO_PACK_GUMPS=0` reads gumpart MUL/UOP even when the pack has gumps.
+A record store with magic `GUMP` holding every gump id the client's `GumpsLoader` resolves, with `gump.def` and loose `Gumps/*.gump` files already applied. The client reads gumps only from here (`GumpsLoader`); a pack without this file is refused (convert again). There is no MUL/UOP fallback.
 
 - **`StoreHeader.flags`** bit 0: converted from `gumpartLegacyMUL.uop` (ClassicUO's `UseUOPGumps`; the status gump's layout depends on it).
 - **Slots:** `slotCount` = highest present id + 1. `arg` = the gump.def alias hue (0 = none).
 - **Records:** `meta0` = width, `meta1` = height, `meta2` = payload layout. The record table is the size table: the width and height of any gump are known without decoding it.
 - **Payload layouts** (`Uo.Pack.GumpCodec`), both lossless 16-bit:
-  - 0, texels: `width*height` B5G5R5A1 `u16`, row-major. Texel 0 = transparent, else bit 15 set and bits 0-14 the source colour. Used with codec 1.
-  - 1, run-length rows: `u32 rowStart[height]` (in 4-byte units from the start of this table), then `(u16 texel, u16 run)` pairs. Row `y`'s runs end where row `y+1`'s start (the last row's at the end of the payload); texels no run reaches are transparent. This is the client's own entry layout, re-encoded canonically (a run per change of texel, no trailing transparent run). Used with codec 0.
-  - Any (layout, codec) pair is valid for a reader. Ship profile: an image whose run-length payload is at most 64 KiB (`--gump-small n`, default 65,536) is stored as layout 1, codec 0; every other image as layout 0, codec 1 (Brotli quality 9). `--raw-gumps` stores every image as layout 1, codec 0.
+  - 0, texels: `width*height` B5G5R5A1 `u16`, row-major. Texel 0 = transparent, else bit 15 set and bits 0-14 the source colour. Used for large images.
+  - 1, run-length rows: `u32 rowStart[height]` (in 4-byte units from the start of this table), then `(u16 texel, u16 run)` pairs. Row `y`'s runs end where row `y+1`'s start (the last row's at the end of the payload); texels no run reaches are transparent. This is the client's own entry layout, re-encoded canonically (a run per change of texel, no trailing transparent run). Used for small images.
+  - Any (layout, codec) pair is valid for a reader. Ship profile: an image whose run-length payload is at most 64 KiB (`--gump-small n`, default 65,536) is stored as layout 1, every other image as layout 0, both with codec 2 (zstd 19), or codec 0 where zstd does not shrink the record. `--raw-gumps` stores every image as layout 1, codec 0.
 - **Lossless:** the stored texel is the source value's colour bits plus bit 15 = visible. ClassicUO's decode ignores bit 15, so every image the client draws is reproduced exactly. Hueing needs the exact 5-bit gray texels, which a lossy format would not keep.
 - **Drawing a gump** (ClassicUO `GumpsLoader.GetGump`): each visible texel `v` becomes RGBA8 with ClassicUO's 5-to-8-bit table (`HuesHelper.Color16To32`, not the canonical expansion: gumps go through the CPU and the batcher's RGBA8 atlas, and parity is with the MUL path) and alpha 255. With a slot hue `h`, `1 <= h < hue count`, first `v = hues[h - 1].colors[(v >> 10) & 31]`, and the texel stays visible only if that is not 0.
-- **Converter resolution:** ids whose index entries are identical (gump.def copies the entry and sets a hue; UOP and MUL may alias too) share one record, and so do ids with identical decoded images. An id with a loose `Gumps/<id>.gump` file gets its own record from that file, with no hue; a broken file falls back to the archive entry with its hue. The client does not read loose gump files when the pack has gumps; re-run the converter (`--only gumps`) after changing them.
+- **Converter resolution:** ids whose index entries are identical (gump.def copies the entry and sets a hue; UOP and MUL may alias too) share one record, and so do ids with identical decoded images. An id with a loose `Gumps/<id>.gump` file gets its own record from that file, with no hue; a broken file falls back to the archive entry with its hue. The client does not read loose gump files; re-run the converter (`--only gumps`) after changing them.
 
-**Record checks at load** (`GumpsLoader.CheckRecord`): width and height 1..4096; layout 0 with `rawBytes = width*height*2` exactly; layout 1 with `rawBytes` a multiple of 4, at least the row table (`4*height`) and at most `4*height + 4*width*height`; any other layout is invalid; a Brotli record no larger than Brotli's bound for `rawBytes`. A record that fails, or whose payload later fails to decode, is invalid for the session: its ids are absent, the error is logged once per record, and nothing retries it.
+**Record checks at load** (`GumpsLoader.CheckRecord`): width and height 1..4096; layout 0 with `rawBytes = width*height*2` exactly; layout 1 with `rawBytes` a multiple of 4, at least the row table (`4*height`) and at most `4*height + 4*width*height`; any other layout is invalid; a compressed record no larger than its codec's bound for `rawBytes` (`PackCodec.MaxStoredBytes`). A record that fails, or whose payload later fails to decode, is invalid for the session: its ids are absent, the error is logged once per record, and nothing retries it.
 
 **Client use** (`GumpsLoader`):
 
@@ -463,7 +490,7 @@ A record store with magic `GUMP` holding every gump id the client's `GumpsLoader
 
 ## Text: fonts, cliloc, speech (`text/`)
 
-ASCII fonts (fonts.mul), unicode fonts (unifont*.mul), cliloc in every language the client folder has (Cliloc.*), and speech.mul's keyword table. The client reads each from here when its file exists (`FontsLoader`, `ClilocLoader`, `SpeechesLoader`); without it, or when the file is invalid as a whole, it reads the MUL files and says so in the log. `CUO_PACK_TEXT=0` reads the MUL files even when the pack has text.
+ASCII fonts (fonts.mul), unicode fonts (unifont*.mul), cliloc in every language the client folder has (Cliloc.*), and speech.mul's keyword table. The client reads each only from here (`FontsLoader`, `ClilocLoader`, `SpeechesLoader`); a pack without one of these files is refused (convert again). There is no MUL fallback.
 
 The converter produces each file through a frozen copy of the client's loader, so the pack holds what the client resolved, quirks included: a unicode glyph whose width or height is not positive is no glyph, an ASCII glyph past the end of fonts.mul has no texel array, unifont1 is unifont when unifont1.mul is missing, a cliloc text stops at its first NUL. A unicode glyph whose data runs past the end of its file gets no glyph and is listed by the converter. The folder's `Clilocs.txt` becomes the overrides record.
 
@@ -501,7 +528,7 @@ A record store with magic `CLIL` (0x4C494C43): one record per language, and at m
   | ends | u32[count]; string `i` is `blob[ends[i-1] .. ends[i])` (from 0 for `i` = 0) |
   | blob | UTF-8, the strings back to back in id order |
 
-  A string is the UTF-8 encoding of the client's decoded text (cut at the first NUL, invalid bytes as U+FFFD). Ship profile: codec 0 (`--cliloc-brotli` stores the whole record as one Brotli stream).
+  A string is the UTF-8 encoding of the client's decoded text (cut at the first NUL, invalid bytes as U+FFFD). Ship profile: codec 0 (`--cliloc-compress` stores the whole record as one zstd frame).
 - **Overrides record:** the converter folds the client folder's `Clilocs.txt`, or the file named by `--cliloc-overrides`, into a flat record of its own (`--no-cliloc-overrides` leaves it out), parsed by `ClilocOverrides.Parse`, the same rules the client uses for the loose file: one "number text" per line, a tab or the first run of spaces between them, blank lines and `#` lines skipped, a later line wins.
 - **Lookups:** the client reads the language's record and, for any other language, enu's, plus the overrides record. A lookup tries, in order: a loose `Clilocs.txt` in the client folder, the pack's overrides record, the language, then enu.
 - **Converter discovery** (`ClilocDiscovery.Find`): files whose name starts with `Cliloc.` in any case; the extension (1-4 ASCII letters or digits) is the language code. Exports and backups beside them are told apart by content, not by name: a cliloc file is BWT-compressed (byte 3 = 0x8E) or a raw table whose records add up exactly to the file's end. `--cliloc-skip a,b` drops more by extension. No language left, no enu, or two files for one code (names differing only in case) fail the conversion.
@@ -512,11 +539,11 @@ Not a record store (the client uses the whole table): `FileHeader` with magic `S
 
 ### Untrusted input (text)
 
-- A store's extents and codecs are checked by `RecordStore.Open`; a store that fails is not used and the MUL files serve instead.
+- A store's extents and codecs are checked by `RecordStore.Open`. A font store that fails stops the load; a cliloc or speech file that fails is not used (logged as an error), and nothing replaces it.
 - **Font store topology** (`TextConst.OpenAsciiStore`, `OpenUnicodeStore`): unifont.bin has exactly 5,120 slots; fonts.bin has 1..256. Anything else rejects the file as a whole.
 - **Fonts:** an ASCII record must add up exactly (header table plus the texels it declares, flags only bit 0, pad 0) and a glyph without texels must be 0x0; its raw size is at most `224*4 + 224*255*255*2`. A unicode page payload is at most `2048 + 256*16*127` bytes, every glyph's rows must lie inside the payload, and absent glyphs are all zero. A record that fails, or whose read or decode fails, is absent for the session (logged once). Unicode glyph offsets may be anything an sbyte holds; the renderer clips every raster write.
-- **Cliloc:** a record's raw size is at most 256 MiB and adds up exactly (`8 + 8*count + blobBytes`), with strictly ascending ids and string ends that never decrease or pass the blob. A language record that fails makes the pack's languages unusable and the Cliloc.* files serve; an overrides record that fails is ignored (logged) and the languages still serve.
-- **Speech:** at most 2^20 entries and 64 MiB of text, and the sizes must add up to the file's exact length before anything is allocated; the ends must not decrease or pass the blob. Otherwise the file is not used and speech.mul serves.
+- **Cliloc:** a record's raw size is at most 256 MiB and adds up exactly (`8 + 8*count + blobBytes`), with strictly ascending ids and string ends that never decrease or pass the blob. A language record that fails serves nothing (a reload keeps the strings it had); an overrides record that fails is ignored (logged) and the languages still serve.
+- **Speech:** at most 2^20 entries and 64 MiB of text, and the sizes must add up to the file's exact length before anything is allocated; the ends must not decrease or pass the blob. Otherwise the file is not used and the keyword table is empty.
 
 ## Audio (`audio/`)
 
@@ -531,7 +558,7 @@ A record store with magic `SNDS` (0x53444E53).
 - **`StoreHeader.flags`** bit 0: converted from `soundLegacyMUL.uop` (else `sound.mul` + `soundidx.mul`). Informational.
 - **Slots:** `slotCount` = highest present id + 1. `arg` = 0 and `reserved` = 0; readers leave out a slot with either set. Ids that share an archive entry (`Sound.def` aliases) share one record.
 - **Records:** codec 0 only, so playing needs no decode. `meta0` = sample rate, must be 22,050; `meta1` = channels, must be 1; `meta2` = name length, 0..40. Payload: `rawBytes - meta2` bytes of 16-bit signed little-endian PCM, a non-zero even length (whole samples), then the name. The name is the archive entry's 40-byte name field up to its first NUL (for example `sword1.wav`), or a loose file's name without the extension.
-- **Converter resolution** (`poc/Uo.Converter/AudioImport.cs`):
+- **Converter resolution** (`tools/Uo.Converter/AudioImport.cs`):
   - the archive the client picked: the UOP on UOP installations when it exists, else the MUL pair;
   - `Sound.def` applied as the client applied it: an id that already has data is skipped, each group entry with data replaces it (the last one wins), and `-1` clears it;
   - then the client folder's loose `Sounds/<id>.wav` files over it, through `AudioConst.ReadWaveFile`: at most `MaxWaveFileBytes` (64 MiB + 1 MiB) checked before the read, chunk sizes compared by subtraction, 22,050 Hz mono 16-bit, and a non-empty even data chunk. A loose file that fails any of these falls back to the archive entry and is listed as a warning;
@@ -600,24 +627,24 @@ camelCase JSON, read case-insensitively (`Uo.Pack.Manifest`):
 
 ## Ship profile
 
-`dotnet run -c Release --project poc/Uo.Converter -- --out <pack dir>` with no format flags writes exactly this (`--out` is required; there is no default output folder):
+`dotnet run -c Release --project tools/Uo.Converter -- --out <pack dir>` with no format flags writes exactly this (`--out` is required; there is no default output folder):
 
 | Content | Pages | Compression |
 |---|---|---|
-| Art, texmaps | B5G5R5A1, 2048x2048, full mip chain (6 levels) | Kind 2, 1 MiB chunks |
-| Animations | Indexed8, 1024x1024, mip0 only, plus `palettes.bin` | Kind 2, 1 MiB chunks |
-| Map regions | n/a | Kind 1 |
-| Gumps | record store | Kind 0 file; images up to 64 KiB of run-length payload uncompressed, larger ones as texels with Brotli (quality 9) |
-| Fonts | record stores | Kind 0 files; ASCII fonts and unicode pages up to 16 KiB raw uncompressed, larger ones Brotli (quality 9) |
+| Art, texmaps | B5G5R5A1, 2048x2048, full mip chain (6 levels) | Kind 3 (chunked zstd 19), 1 MiB chunks |
+| Animations | Indexed8, 1024x1024, mip0 only, plus `palettes.bin` | Kind 3 (chunked zstd 19), 1 MiB chunks |
+| Map regions | n/a | Kind 3 (zstd 19), one chunk per region |
+| Gumps | record store | Kind 0 file; every image zstd 19 (small ones as run-length rows, larger ones as texels), raw where zstd does not shrink it |
+| Fonts | record stores | Kind 0 files; ASCII fonts and unicode pages up to 16 KiB raw uncompressed, larger ones zstd 19 |
 | Cliloc | record store | Kind 0 file; language records uncompressed |
 | Sounds, music | record stores | Kind 0 files; records uncompressed (raw PCM; the original MP3 bytes) |
-| Multimap, string dictionary | record stores | Kind 0 files; records over 16 KiB Brotli (quality 9); skills raw |
+| Multimap, string dictionary | record stores | Kind 0 files; records over 16 KiB zstd 19; skills raw |
 | Loose files | n/a | verbatim copies |
 | Everything else | n/a | Kind 0 |
 
 - No install-time unpacking is required. A patcher may rewrite any file to Kind 0, since raw is always valid.
-- Compression and page flags: `--raw-pages`, `--compress-pages` (Kind 1), `--chunk-bytes n`, `--raw-regions`, `--page-size n`, `--anim-page-size n`, `--raw-gumps`, `--gump-small n`, `--raw-text`, `--text-small n`, `--cliloc-brotli`. Experimental page formats (`--format rgba8|bc7`, `--anim-format page`) exist for measurement and are not part of the format.
-- Stages: `--only art,tex,hues,tiledata,data,layers,gumps,fonts,cliloc,speech,sounds,music,skills,multimap,stringdict,loose,maps,anims` (into an existing pack), `--no-maps`, `--no-anims`, `--no-gumps`, `--no-fonts`, `--no-cliloc`, `--no-speech`, `--no-sounds`, `--no-music`, `--verify-only`. `hues` writes `hues_raw.bin` and `radarcol.bin` (and deletes a stale `hues.bin`); `tiledata` writes `tiledata.bin` (and deletes a stale `tiledata_ext.bin`); `data` writes multis, lights, tileart and equipconv; `layers` writes `layerrules.bin`; `fonts` writes `text/fonts.bin` and `text/unifont.bin`; `sounds` and `music` write the audio stores; `skills` writes `skills.bin` and `skillgrp.bin`; `multimap`, `stringdict` and `loose` write the files of their names; `animdata.bin` belongs to `anims`.
+- Compression and page flags: `--raw-pages`, `--compress-pages` (the default, chunked), `--chunk-bytes n`, `--raw-regions`, `--page-size n`, `--anim-page-size n`, `--raw-gumps`, `--gump-small n`, `--raw-text`, `--text-small n`, `--cliloc-compress`, `--zstd-level n` (default 19; other levels are for size and time comparisons, any level is valid for a reader), `--zstd-checksum` (appends zstd's 4-byte content checksum to every frame; off in the ship profile; readers verify it when present). Experimental page formats (`--format rgba8|bc7`, `--anim-format page`) exist for measurement and are not part of the format.
+- Stages: `--only art,tex,hues,tiledata,data,layers,lightclass,gumps,fonts,cliloc,speech,sounds,music,skills,multimap,stringdict,loose,maps,anims` (into an existing pack), `--no-maps`, `--no-anims`, `--no-gumps`, `--no-fonts`, `--no-cliloc`, `--no-speech`, `--no-sounds`, `--no-music`, `--verify-only`. `hues` writes `hues_raw.bin` and `radarcol.bin` (and deletes a stale `hues.bin`); `tiledata` writes `tiledata.bin` (and deletes a stale `tiledata_ext.bin`); `data` writes multis, lights, tileart and equipconv; `layers` writes `layerrules.bin`; `lightclass` writes `lightclass.bin`; `fonts` writes `text/fonts.bin` and `text/unifont.bin`; `sounds` and `music` write the audio stores; `skills` writes `skills.bin` and `skillgrp.bin`; `multimap`, `stringdict` and `loose` write the files of their names; `animdata.bin` belongs to `anims`.
 - **Outputs are replaced, never written in place.** Every pack file the converter writes goes to a temp file in the same folder (`.<name>.<guid>.replacing.tmp`), which is then moved over the target (`Uo.Pack.ReplacingFile`). Replacing the directory entry breaks a hard link instead of writing through it, so a test pack built by hard-linking a published pack's files and then converting `--only <stages>` leaves the published files untouched. A failed write deletes its temp file and leaves the target as it was; the manifest skips leftover temp files.
 - **Published packs are refused as output.** The converter and the pack tools refuse an output folder that is, lies under, or contains a published-packs root (`Uo.Pack.PublishedPacks`). Roots are a built-in default root, the `UO_PACKS_ROOTS` environment variable (`;`-separated), every `--packs-root <dir>` argument, and any ancestor folder holding a `CURRENT` file that names one of its subfolders. Paths are compared in canonical form (symlinks, junctions and drive aliases collapse to one path). When the relationship cannot be established, the write is refused. `--verify-only` only reads, so it may verify a published pack.
 - **No recursive deletes.** A full conversion deletes only the files the previous output's `manifest.json` lists (plus crashed-writer temp files beside them and the manifest itself); a non-empty `--out` without a manifest is refused. `--only anims` deletes the `*.bin` files directly in `anim/`.
@@ -638,19 +665,19 @@ Approximate, from one stock install; they vary with the install.
 
 | Content | On disk |
 |---|---|
-| Art (31 pages + sprites.bin) | about 68 MiB (331 MiB as raw pages) |
-| Texmaps (4 pages) | about 16.5 MiB |
-| Animations (about 2,650 pages + tables) | about 675 MiB (2.6 GiB as raw pages) |
-| Maps (6 facets, 297 regions) | about 57 MiB (350 MiB raw) |
+| Art (31 pages + sprites.bin) | about 62 MiB (331 MiB as raw pages) |
+| Texmaps (4 pages) | about 15 MiB |
+| Animations (about 2,630 pages + tables) | about 645 MiB (2.6 GiB as raw pages) |
+| Maps (6 facets, 297 regions) | about 50 MiB (350 MiB raw) |
 | `tiledata.bin` | about 2.4 MiB |
 | `hues_raw.bin`, `radarcol.bin` | about 0.3 MiB and 0.2 MiB |
-| Gumps | about 58 MiB |
+| Gumps | about 37 MiB |
 | Text | about 23 MiB (eight cliloc languages) |
 | Audio | about 160 MiB sounds, about 104 MiB music |
-| Multimap (rle + 6 facet images) | about 9.1 MiB (30 MiB as files) |
+| Multimap (rle + 6 facet images) | about 8.2 MiB (30 MiB as files) |
 | Skills, skill groups, string dictionary, loose files | about 1 KiB, 0.3 KiB, 0.35 MiB, 0.35 MiB |
 
-Decode cost on one worker (desktop CPU): an anim page about 2.6 ms, an art page about 23 ms (about 4 ms with 8 workers on Kind 2), a region about 2.4 ms.
+Decode cost per unit on one worker (desktop CPU, zstd 19, pinned, busy machine; the 2026-11-19 evaluation measured Brotli at 2.4 to 3.6 times these): a 1 MiB art chunk about 0.6 to 0.8 ms (a whole art page of 11 chunks about 4 ms on one thread, less with several workers), a 512 KB anim chunk about 0.3 ms, a region about 1 ms, a 274 KB gump record about 0.24 ms, a small (7 KB) gump record about 11 us.
 
 ## Not in the pack (stay on MUL/UOP)
 
@@ -663,4 +690,4 @@ Decode cost on one worker (desktop CPU): an anim page about 2.6 ms, an art page 
 
 Picking needs CPU-side alpha. The client decodes pack pages on the CPU (B5G5R5A1 bit 15; Indexed8 index other than 0), and gump records likewise (the picker mask is built from the decoded image at upload). Mask sidecars are not part of the format.
 
-Experimental, not shipped: the `Rgba8` and `Bc7` page formats, and Kind 1 pages (valid, but a page then decodes on one thread only).
+Experimental, not shipped: the `Rgba8` and `Bc7` page formats.

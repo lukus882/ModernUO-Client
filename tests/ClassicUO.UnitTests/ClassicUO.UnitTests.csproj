@@ -3,14 +3,8 @@
     <IsPackable>false</IsPackable>
     <DebugType>Full</DebugType>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
-  </PropertyGroup>
-
-  <!-- the client's CUO_DEVTOOLS (src/Directory.Build.props: on unless -p:CuoDevTools=false), so tests of guarded code compile
-       in the dev variant -->
-  <PropertyGroup Condition="'$(CuoDevTools)' != 'false'">
-    <DefineConstants>$(DefineConstants);CUO_DEVTOOLS</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -35,9 +29,20 @@
     <None Include="IO/Fixtures/seam-noise.mp3;IO/Fixtures/mp3-regressions/*.bin" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <!-- FNA3D (and the SDL3 it links) for the world map PNG decode tests, which call FNA3D's stb_image reader. -->
+  <ItemGroup>
+    <None Include="..\..\external\x64\FNA3D.dll;..\..\external\x64\SDL3.dll" Condition="$([MSBuild]::IsOSPlatform('Windows'))" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\external\lib64\libFNA3D.so.0;..\..\external\lib64\libSDL3.so.0" Condition="$([MSBuild]::IsOSPlatform('Linux'))" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\external\osx\libFNA3D.0.dylib;..\..\external\osx\libSDL3.0.dylib" Condition="$([MSBuild]::IsOSPlatform('OSX'))" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Utility/zlib-vectors.txt" Link="zlib-vectors.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <!-- The converter's audio importer (it depends only on ClassicUO.IO and Uo.Pack), run on synthetic MUL files. -->
   <ItemGroup>
-    <Compile Include="..\..\poc\Uo.Converter\AudioImport.cs" Link="Assets\AudioImport.cs" />
+    <Compile Include="..\..\tools\Uo.Converter\AudioImport.cs" Link="Assets\AudioImport.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -45,6 +50,9 @@
     <!-- The converter's frozen pre-pack loaders, under an extern alias (their types share the client's names): the audio
          tests run verify's model of the client's sound resolution on the real frozen SoundsLoader. -->
     <ProjectReference Include="..\..\tools\ClassicUO.Assets.Mul\ClassicUO.Assets.Mul.csproj" Aliases="frozen" />
+    <!-- The MUL readers (UOFile and friends) that the linked tools/Uo.Converter/AudioImport.cs uses; the client has none,
+         so no alias is needed. -->
+    <ProjectReference Include="..\..\tools\ClassicUO.IO.Mul\ClassicUO.IO.Mul.csproj" />
   </ItemGroup>
 
 </Project>

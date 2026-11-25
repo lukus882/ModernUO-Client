@@ -20,7 +20,7 @@ using GpuTextureFormat = sdl3core::SDL3.SDL.SDL_GPUTextureFormat;
 namespace ClassicUO.Game.Scenes
 {
     /// <summary>
-    /// The world pass of Uo.Render (poc/Uo.Render) on FNA3D's SDL_GPU device, rendering into the world render target.
+    /// The world pass of Uo.Render (src/Uo.Render) on FNA3D's SDL_GPU device, rendering into the world render target.
     /// Land and statics are baked from the pack's map regions; GameScene's list fill stays the authority for visibility,
     /// alpha and picking and reports the differences as per-sprite overrides. Mobiles and items are dynamic sprites from the
     /// ECS extracts (W3: <see cref="MobileAnimationSystem"/> then <see cref="MobileSpriteExtract"/>, and
@@ -60,6 +60,40 @@ namespace ClassicUO.Game.Scenes
         }
 
         public WorldRenderer World => _world;
+
+        private DynamicResidency _residency;
+
+        // asset_prefetch_on_packet: a mobile instance's page in the current world (indexed animation pages have their own
+        // residency; the others share the art pages)
+        private sealed class DynamicResidency : IDynamicPageResidency
+        {
+            private readonly GpuWorldRenderer _owner;
+
+            public DynamicResidency(GpuWorldRenderer owner) => _owner = owner;
+
+            public bool Resident(in SpriteInstance instance)
+            {
+                WorldRenderer w = _owner._world;
+
+                return (instance.Flags & SpriteInstance.FlagIndexed) != 0
+                    ? w.AnimPages == null || w.AnimPages.IsResident(instance.Page - _owner._pack.AnimPageBase)
+                    : w.Pages.IsResident(instance.Page);
+            }
+
+            public void Request(in SpriteInstance instance)
+            {
+                WorldRenderer w = _owner._world;
+
+                if ((instance.Flags & SpriteInstance.FlagIndexed) != 0)
+                {
+                    w.AnimPages?.Prefetch(instance.Page - _owner._pack.AnimPageBase, w.Frame);
+                }
+                else
+                {
+                    w.Pages.Prefetch(instance.Page, w.Frame);
+                }
+            }
+        }
         public int CaptureFallbacks { get; private set; }
 
         /// <summary>E12 (CUO_GPU_ITEM_CHECK): the probe pass runs the capture before the batcher begins (and suppressed:
@@ -239,8 +273,9 @@ namespace ClassicUO.Game.Scenes
                     // (4 MiB of instances, 1 MiB per Indexed8 anim layer)
                     MaxDynamic = 131072,
                     // Grow on demand (memory per client, several clients at once): the anim pages and instance buffer
-                    // start at 32 layers (32 MiB) and 256k instances (8 MiB) and double at 75% occupancy up to the old
-                    // fixed sizes, 128 / 2M (128 + 64 MiB), which the large scene still reaches. The art pages start at
+                    // start at 32 layers (32 MiB) and 256k instances (8 MiB) and double at 75% occupancy up to 256 anim
+                    // layers (256 MiB; 128 until gpu-popin round 6, which a crowd after the all-bodies tour overran) and 2M
+                    // instances (64 MiB), which the large scene still reaches. The art pages start at
                     // their ceiling, 24 layers (256 MiB): every login filled 12 by frame 15 (GrowthPolicy.ArtLayersStart).
                     // CUO_GPU_GROW=0 starts at the ceilings (the old fixed sizes, for A/B).
                     Layers = GrowOnDemand ? GrowthPolicy.ArtLayersStart : GrowthPolicy.ArtLayersMax,
@@ -293,24 +328,13 @@ namespace ClassicUO.Game.Scenes
             _offsetY = offsetY;
         }
 
-#if CUO_DEVTOOLS
-        /// <summary>CUO_FILL_DIAMOND_CHECK: land and static override calls so far (CLEANUP(release)).</summary>
-        internal static int OverrideCalls;
-#endif
-
         public void LandOverride(int x, int y, byte alpha, bool hidden, ushort highlightHue, bool forceShow = false)
         {
-#if CUO_DEVTOOLS
-            OverrideCalls++;
-#endif
             _world.SetLandOverride(x, y, alpha, hidden, highlightHue, forceShow);
         }
 
         public void StaticOverride(int x, int y, int z, ushort graphic, byte alpha, bool hidden, ushort highlightHue, bool forceShow = false)
         {
-#if CUO_DEVTOOLS
-            OverrideCalls++;
-#endif
             _world.SetStaticOverride(x, y, z, graphic, alpha, hidden, highlightHue, forceShow);
         }
 
@@ -364,6 +388,7 @@ namespace ClassicUO.Game.Scenes
         {
             SetLandSeason(season);
             _world.GeometricDepth = DepthModel.On;
+            _world.WetSurfaceDepth = WetSurfaceDepth.On;
             UpdateWaterWobble();
         }
 
@@ -629,6 +654,7 @@ namespace ClassicUO.Game.Scenes
 
             mobile.DrawAura(batcher, posX, posY, depth);
             extract.Begin(_pack, _offsetX, _offsetY);
+            extract.PageResidency = _world != null ? _residency ??= new DynamicResidency(this) : null;
             extract.Emit(e, data, in state, in render, posX, posY, depth, mobile.FrameCache);
 
             // the view's side effects: picking (unless recorded below), text and health bars read FrameInfo and IsFlipped
@@ -734,6 +760,10 @@ namespace ClassicUO.Game.Scenes
 
         private bool Emit(Texture2D texture, Vector2 position, Rectangle source, Vector3 hue, bool flip, float depth, SpriteCaptureMode mode)
         {
+            // anim_atlas_lru / atlas_lru: the Gpu world draws from the pack pages, but the client atlas page this sprite was
+            // looked up in stays in use while the object is drawn (its sizes and the pick masks come from it)
+            ClassicUO.Renderer.Animations.AtlasPageClock.Touch(texture);
+
             if (!PackSpriteMap.TryFind(texture, source, out uint packRef, out Point origin))
             {
                 return Fallback(texture, position, source, hue, flip, depth, mode);
@@ -891,7 +921,7 @@ namespace ClassicUO.Game.Scenes
         }
 
         private static void GeoTile(ref SpriteInstance inst, GameObject obj, ref StaticTiles td) =>
-            inst.GeoTile(obj.X, obj.Y, obj.Z, td.Height, SpriteInstance.GeoShapeBits(td.IsWall, td.IsBackground, td.IsSurface, td.Height));
+            inst.GeoTile(obj.X, obj.Y, obj.Z, td.Height, SpriteInstance.GeoShapeBits(td.IsWall, td.IsBackground, td.IsSurface, td.IsWet, td.Height));
 
         /// <summary>The last Render drew everything its view needs (WorldRenderer.VisibleReady).</summary>
         public bool VisibleReady => _world != null && _world.VisibleReady;
@@ -910,8 +940,7 @@ namespace ClassicUO.Game.Scenes
                 return false;
             }
 
-            _world.RenderViewReuse = Settings.GlobalSettings.RenderViewReuse;
-            _world.UploadSkipUnchanged = Settings.GlobalSettings.UploadSkipUnchanged;
+            _world.RingPrefetch = Map.Map.RingPrefetch;
             _world.Prepare(in camera);
 #if CUO_DEVTOOLS
             GoldenCapture.EndGpu(DynamicInstances);

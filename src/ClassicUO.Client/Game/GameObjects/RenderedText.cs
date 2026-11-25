@@ -40,6 +40,11 @@ namespace ClassicUO.Game
             }
         );
 
+        internal static int PoolCount => _pool.Count;
+        internal static int PoolMax => _pool.MaxSize;
+        internal static int PoolMisses => _pool.Misses;
+        internal static int PoolDropped => _pool.Dropped;
+
         private static PixelPicker _picker = new PixelPicker();
         private byte _font;
 
@@ -49,11 +54,14 @@ namespace ClassicUO.Game
         private TextQuadCacheKey _quadKey;
         private bool _quadRunsValid;
 #if CUO_DEVTOOLS
-        // CLEANUP(release): fresh layout/atlas traversal next to text_quad_cache.
+        // fresh layout/atlas traversal next to text_quad_cache.
         private static readonly bool _textQuadCheck = Environment.GetEnvironmentVariable("CUO_TEXT_QUAD_CHECK") == "1";
         private List<TextQuadRun> _quadCheckRuns;
         private static long _quadChecks, _quadMismatches;
         private static uint _quadLogAt;
+        // CUO_FONT_LAYOUT_CHECK: a private copy of _info, compared at draws and when the layout is dropped
+        private FontLayoutCheck.Snapshot _layoutSnapshot;
+        private int _layoutCheckDraws;
 #endif
 
         public bool IsUnicode { get; set; }
@@ -115,6 +123,7 @@ namespace ClassicUO.Game
                     _quadRunsValid = false;
                     _quadKey = default;
                     _quadRuns?.Clear();
+                    DropLayout();
                     _text = value;
 
                     if (string.IsNullOrEmpty(value))
@@ -214,9 +223,43 @@ namespace ClassicUO.Game
                         {
                             Client.Game.UO.FileManager.Fonts.SetUseHTML(false);
                         }
+#if CUO_DEVTOOLS
+                        FontLayoutCheck check = Client.Game?.UO?.FontLayoutCheck;
+
+                        if (check != null && check.Active)
+                        {
+                            _layoutSnapshot = check.Take(_info);
+                        }
+#endif
                     }
                 }
             }
+        }
+
+        // The layout is replaced or dropped: its nodes go back to the font loader's pool (font_layout_pool; nothing else keeps
+        // them: readers of GetInfo use it within one call).
+        private void DropLayout()
+        {
+            MultilinesFontInfo info = _info;
+
+            if (info == null)
+            {
+                return;
+            }
+
+            _info = null;
+#if CUO_DEVTOOLS
+            FontLayoutCheck check = Client.Game?.UO?.FontLayoutCheck;
+
+            if (check != null && check.Active)
+            {
+                check.Compare(_text, info, _layoutSnapshot, "release");
+            }
+
+            _layoutSnapshot = null;
+#endif
+
+            Client.Game.UO.FileManager.Fonts.ReleaseLayout(info);
         }
 
         public int LinesCount { get; set; }
@@ -503,6 +546,17 @@ namespace ClassicUO.Game
             {
                 return false;
             }
+#if CUO_DEVTOOLS
+            if ((++_layoutCheckDraws & 15) == 0)
+            {
+                FontLayoutCheck check = Client.Game.UO.FontLayoutCheck;
+
+                if (check.Active)
+                {
+                    check.Compare(_text, _info, _layoutSnapshot, "draw");
+                }
+            }
+#endif
 
             var atlas = Client.Game.UO.FontGlyphAtlas;
             if (atlas == null)
@@ -986,6 +1040,10 @@ namespace ClassicUO.Game
                 Texture.Dispose();
             }
 
+            DropLayout();
+
+            // a pooled object no longer keeps its last string alive
+            _text = string.Empty;
             _pool.ReturnOne(this);
         }
     }

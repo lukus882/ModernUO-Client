@@ -23,56 +23,15 @@ namespace ClassicUO.Game.Managers
         protected TextObject FirstNode;
         protected TextObject DrawPointer;
 
-        // text_tail_cache: the last node reached from FirstNode through DRight, valid while no link changed since it was
+        // the last node reached from FirstNode through DRight, valid while no link changed since it was
         // taken (TextObject.LinkVersion)
         private TextObject _tail;
         private uint _tailVersion;
         private bool _tailValid;
 
-#if CUO_DEVTOOLS
-        // CLEANUP(release): the gate's override of the setting (CUO_TEXT_TAIL=1|0) and the checker
-        private static readonly bool? s_env = Environment.GetEnvironmentVariable("CUO_TEXT_TAIL") switch
-        {
-            "1" => true,
-            "0" => false,
-            _ => null
-        };
-
-        private static readonly bool s_check = Environment.GetEnvironmentVariable("CUO_TEXT_ORDER_CHECK") == "1";
-
-        /// <summary>Tests: the checker for every renderer (null: <c>CUO_TEXT_ORDER_CHECK=1</c>).</summary>
-        internal static bool? CheckOverride;
-
-        /// <summary>Checker counts over the session: uses compared with the full walk, differences found.</summary>
-        public static long Checks, Mismatches;
-
-        /// <summary>Tests: sees each mismatch line.</summary>
-        internal static Action<string> MismatchObserver;
-
-        private uint _nextLog;
-#endif
-
-        /// <summary>Tests: the switch (null: the setting).</summary>
-        internal static bool? OverrideForTests;
-
-        public static bool TailCacheOn
-        {
-            get
-            {
-                if (OverrideForTests.HasValue)
-                {
-                    return OverrideForTests.Value;
-                }
-
-#if CUO_DEVTOOLS
-                if (s_env.HasValue)
-                {
-                    return s_env.Value;
-                }
-#endif
-                return Settings.GlobalSettings != null && Settings.GlobalSettings.TextTailCache;
-            }
-        }
+        // the earliest Time of a linked text after the last prune (nothing is expired while Time.Ticks <=
+        // it); 0 = walk at the next Update (a text was added)
+        private long _pruneAt;
 
         public override void Destroy()
         {
@@ -81,7 +40,42 @@ namespace ClassicUO.Game.Managers
 
         public virtual void Update()
         {
+            PruneExpired();
+
             ProcessWorldText(false);
+        }
+
+        // unlink the texts the draw pass would skip for being expired. Time never moves after a text is added
+        // (the Time.Ticks it expires at is set before AddMessage), so an expired one stays expired; the live ones keep their order.
+        private void PruneExpired()
+        {
+            long now = ClassicUO.Time.Ticks;
+
+            if (now <= _pruneAt)
+            {
+                return;
+            }
+
+            long earliest = long.MaxValue;
+            TextObject t = FirstNode.DRight;
+
+            while (t != null)
+            {
+                TextObject next = t.DRight;
+
+                if (t.Time < now)
+                {
+                    t.UnlinkD();
+                }
+                else if (t.Time < earliest)
+                {
+                    earliest = t.Time;
+                }
+
+                t = next;
+            }
+
+            _pruneAt = earliest;
         }
 
         /// <summary>The last node of the list; the cached one while no link changed since it was taken.</summary>
@@ -118,15 +112,25 @@ namespace ClassicUO.Game.Managers
 
             int mouseX = Mouse.Position.X;
             int mouseY = Mouse.Position.Y;
+            bool trackVisual = Loop.VisualDue.Tracking;
 
             for (TextObject o = DrawPointer; o != null; o = o.DLeft)
             {
+#if CUO_DEVTOOLS
+                if (FrameStats.On)
+                {
+                    CountNode(o);
+                }
+#endif
                 if (o.IsDestroyed || o.RenderedText == null || o.RenderedText.IsDestroyed || !o.RenderedText.HasContent || o.Time < ClassicUO.Time.Ticks)
                 {
                     continue;
                 }
 
-                NoteVisualDue(o);
+                if (trackVisual)
+                {
+                    NoteVisualDue(o);
+                }
 
                 ushort hue = 0;
 
@@ -161,6 +165,9 @@ namespace ClassicUO.Game.Managers
                     y += startY;
                 }
 
+#if CUO_DEVTOOLS
+                FrameStats.Inc(FrameCounter.TextDrawn);
+#endif
                 o.RenderedText.Draw
                 (
                     batcher,
@@ -173,6 +180,28 @@ namespace ClassicUO.Game.Managers
             }
         }
 
+#if CUO_DEVTOOLS
+        // text-walk: classifies a node of the list as Draw reaches it (same test as the skip above)
+        private static void CountNode(TextObject o)
+        {
+            FrameStats.Inc(FrameCounter.TextNodes);
+
+            if (o.IsDestroyed || o.RenderedText == null || o.RenderedText.IsDestroyed || !o.RenderedText.HasContent)
+            {
+                FrameStats.Inc(FrameCounter.TextNoContent);
+            }
+            else if (o.Time < ClassicUO.Time.Ticks)
+            {
+                FrameStats.Inc(FrameCounter.TextExpired);
+                FrameStats.Inc(o.Owner is Mobile ? FrameCounter.TextExpMobile : o.Owner is Item ? FrameCounter.TextExpItem : FrameCounter.TextExpOther);
+            }
+            else
+            {
+                FrameStats.Inc(FrameCounter.TextLive);
+            }
+        }
+#endif
+
         public void MoveToTop(TextObject obj)
         {
             if (obj == null)
@@ -182,6 +211,7 @@ namespace ClassicUO.Game.Managers
 
             obj.UnlinkD();
             LinkVersion++;
+            _pruneAt = 0;
 
             TextObject next = FirstNode.DRight;
             FirstNode.DRight = obj;
@@ -205,38 +235,8 @@ namespace ClassicUO.Game.Managers
             }
             else
             {
-                bool cache = TailCacheOn;
-#if CUO_DEVTOOLS
-                bool check = CheckOverride ?? s_check;
-
-                if (check)
-                {
-                    TextObject kept = _tailValid && _tailVersion == LinkVersion ? _tail : null;
-                    TextObject walked = WalkToTailBounded();
-
-                    if (walked == null)
-                    {
-                        // a DRight cycle: report it and leave the pass without walking (the unbounded walk would not end)
-                        Checks++;
-                        Mismatch("link order: forward walk does not end (cycle)");
-                        _tailValid = false;
-                        DrawPointer = FirstNode;
-                        return;
-                    }
-
-                    CheckOrder(kept, walked, cache);
-                    _tail = walked;
-                    _tailVersion = LinkVersion;
-                    _tailValid = true;
-                    DrawPointer = cache ? Tail : walked;
-                    return;
-                }
-#endif
-                if (cache)
-                {
-                    DrawPointer = Tail;
-                    return;
-                }
+                DrawPointer = Tail;
+                return;
             }
 
             for (DrawPointer = FirstNode; DrawPointer != null; DrawPointer = DrawPointer.DRight)
@@ -255,6 +255,12 @@ namespace ClassicUO.Game.Managers
                     }
                 }
 
+#if CUO_DEVTOOLS
+                if (FrameStats.On)
+                {
+                    FrameStats.Inc(FrameCounter.TextFwdNodes);
+                }
+#endif
                 if (DrawPointer.DRight == null)
                 {
                     break;
@@ -264,113 +270,13 @@ namespace ClassicUO.Game.Managers
             if (doit)
             {
                 // the full walk just reached the real tail: refresh the kept one from it
-#if CUO_DEVTOOLS
-                if (CheckOverride ?? s_check)
-                {
-                    CheckOrder(_tailValid && _tailVersion == LinkVersion ? _tail : null, DrawPointer, TailCacheOn);
-                }
-#endif
                 _tail = DrawPointer;
                 _tailVersion = LinkVersion;
                 _tailValid = true;
             }
         }
 
-#if CUO_DEVTOOLS
-        // CLEANUP(release): the checker's walk: null when it passes a million nodes (a cycle)
-        private TextObject WalkToTailBounded()
-        {
-            TextObject t = FirstNode;
-
-            for (int n = 0; t.DRight != null; n++)
-            {
-                if (n > 1_000_000)
-                {
-                    return null;
-                }
-
-                t = t.DRight;
-            }
-
-            return t;
-        }
-
-        // CLEANUP(release): CUO_TEXT_ORDER_CHECK. kept is the tail kept from earlier uses (null: none valid, nothing to
-        // compare); walked is the full walk's. The link order is checked in both directions.
-        private void CheckOrder(TextObject kept, TextObject walked, bool cache)
-        {
-            Checks++;
-
-            if (kept != null && !ReferenceEquals(kept, walked))
-            {
-                Mismatch($"kept tail differs from the walked tail (kept {Describe(kept)}, walked {Describe(walked)})");
-            }
-
-            int forward = 0;
-            TextObject last = FirstNode;
-
-            for (TextObject t = FirstNode; t != null; t = t.DRight)
-            {
-                forward++;
-                last = t;
-
-                if (t.DRight != null && !ReferenceEquals(t.DRight.DLeft, t))
-                {
-                    Mismatch($"link order: {Describe(t.DRight)}.DLeft is not its DRight owner");
-                }
-
-                if (forward > 1_000_000)
-                {
-                    Mismatch("link order: forward walk does not end (cycle)");
-
-                    return;
-                }
-            }
-
-            if (!ReferenceEquals(last, walked))
-            {
-                Mismatch("walked tail is not the forward walk's last node");
-            }
-
-            int backward = 0;
-
-            for (TextObject t = walked; t != null && backward <= forward; t = t.DLeft)
-            {
-                backward++;
-            }
-
-            if (backward != forward)
-            {
-                Mismatch($"link order: {forward} nodes forward from the head, {backward} backward from the tail");
-            }
-
-            uint now = (uint)ClassicUO.Time.Ticks;
-
-            if (now >= _nextLog)
-            {
-                _nextLog = now + 5000;
-                Log.Info($"[text-order-check] text_tail_cache={(cache ? "on" : "off")}, checks {Checks}, mismatches {Mismatches}");
-            }
-        }
-
-        private static string Describe(TextObject o)
-        {
-            return o == null ? "null" : $"#{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o)}";
-        }
-
-        private static void Mismatch(string what)
-        {
-            Mismatches++;
-            MismatchObserver?.Invoke(what);
-
-            if (Mismatches <= 20)
-            {
-                Log.Warn($"[text-order-check] mismatch: {what}");
-            }
-        }
-#endif
-
-        // present_on_change_anim_due (evloop-4): a drawn text disappears once Time.Ticks passes its Time and, with text_fading,
+        // visual-due tracking (evloop-4): a drawn text disappears once Time.Ticks passes its Time and, with text_fading,
         // fades every frame over its last second (CalculateAlpha)
         private static void NoteVisualDue(TextObject o)
         {
@@ -460,6 +366,7 @@ namespace ClassicUO.Game.Managers
 
             obj.UnlinkD();
             LinkVersion++;
+            _pruneAt = 0;
 
             TextObject item = FirstNode;
 
@@ -529,6 +436,7 @@ namespace ClassicUO.Game.Managers
             FirstNode.DRight = null;
             DrawPointer = null;
             LinkVersion++;
+            _pruneAt = 0;
         }
     }
 }

@@ -210,8 +210,8 @@
   <data name="FPSInactive" xml:space="preserve">
     <value>Reduce FPS when game is inactive</value>
   </data>
-  <data name="UncapFPS" xml:space="preserve">
-    <value>Uncapped FPS (no frame limiter)</value>
+  <data name="FPSLimitOff" xml:space="preserve">
+    <value>Off</value>
   </data>
   <data name="VSync" xml:space="preserve">
     <value>VSync</value>
@@ -1672,11 +1672,5 @@ start your first counter</value>
   </data>
   <data name="JournalFileWithSerial" xml:space="preserve">
     <value>Add speaker serial to journal entries</value>
-  </data>
-  <data name="ReloadOurAssets" xml:space="preserve">
-    <value>Reload our art, gumps, sounds and strings</value>
-  </data>
-  <data name="OurAssetsReloaded" xml:space="preserve">
-    <value>Our assets reloaded.</value>
   </data>
 </root>

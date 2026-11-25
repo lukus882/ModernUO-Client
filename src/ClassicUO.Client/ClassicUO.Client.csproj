@@ -43,13 +43,13 @@
   </Target>
 
   <PropertyGroup Condition="'$(Configuration)'=='Release'">
-    <OutputPath>$(ProjectDir)..\..\bin\Release\</OutputPath>
+    <OutputPath>$(ProjectDir)..\..\bin\Release$(CuoVariantSuffix)\</OutputPath>
     <PublishDir>$(ProjectDir)..\..\bin\dist\</PublishDir>
     <Optimize>true</Optimize>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)'=='Debug'">
-    <OutputPath>$(ProjectDir)..\..\bin\Debug\</OutputPath>
+    <OutputPath>$(ProjectDir)..\..\bin\Debug$(CuoVariantSuffix)\</OutputPath>
     <DefineConstants>$(DefineConstants);TRACE</DefineConstants>
   </PropertyGroup>
 
@@ -76,7 +76,12 @@
     <ProjectReference Include="..\ClassicUO.Ecs\ClassicUO.Ecs.csproj" />
     <ProjectReference Include="..\ClassicUO.Renderer\ClassicUO.Renderer.csproj" />
     <ProjectReference Include="..\ClassicUO.Utility\ClassicUO.Utility.csproj" />
-    <ProjectReference Include="..\..\poc\Uo.Render\Uo.Render.csproj" />
+    <ProjectReference Include="..\Uo.Render\Uo.Render.csproj" />
+  </ItemGroup>
+
+  <!-- The packet code (Network/, StackDataReader) names ValueStringBuilder without importing Uo.Buffers; it moves to the network rework, so it is aliased here instead of edited. -->
+  <ItemGroup>
+    <Using Include="Uo.Buffers.ValueStringBuilder" Alias="ValueStringBuilder" />
   </ItemGroup>
 
   <!-- Uo.Render binds SDL3 through SDL3-CS's SDL3.Core assembly while FNA compiles SDL3.Legacy.cs into FNA.dll; both
@@ -127,12 +132,6 @@
     <DataFiles_lib64 Include="$(ProjectDir)..\..\external\lib64\*.*" />
     <DataFiles_osx Include="$(ProjectDir)..\..\external\osx\*.*" />
     <DataFiles_vulkan Include="$(ProjectDir)..\..\external\vulkan\icd.d\*.*" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Reference Include="cuoapi">
-      <HintPath>..\..\external\cuoapi\cuoapi.dll</HintPath>
-    </Reference>
   </ItemGroup>
 
   <PropertyGroup>

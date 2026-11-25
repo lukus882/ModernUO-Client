@@ -30,9 +30,7 @@ namespace ClassicUO.Game
     /// <see cref="Placement"/> token that the placement consumes.</item>
     /// </list>
     /// <para>
-    /// Operations do not nest, and only operations open a scope (one documented exception: the player's own walk from a
-    /// position or direction callback joins the open unfolded operation on that player, see <see cref="AdmittedPlayerWalk"/>).
-    /// A violation (nesting, a placement that is not outstanding,
+    /// Operations do not nest, and only operations open a scope. A violation (nesting, a placement that is not outstanding,
     /// a removal of an item this World does not hold, an item upsert of a live mobile) is a bug in the caller: it throws in
     /// CUO_DEVTOOLS builds; in a release build it logs an error once per kind, so a funnel bug never disconnects a player
     /// (coordinator, T1 round 2). A nested operation is then rejected outright (nothing changes; T1 round 4: production code
@@ -201,6 +199,10 @@ namespace ClassicUO.Game
                 {
                     w._world.Ecs.EndFold(_fold);
                 }
+#if CUO_DEVTOOLS
+                // net-rework parity harness: the subject's state after the operation is part of its packet's effect
+                ClassicUO.Network.Harness.NetTrace.Dispatching?.OpEnd(w._subject);
+#endif
 
                 w._open = false;
                 w._subject = null;
@@ -287,6 +289,14 @@ namespace ClassicUO.Game
         {
             if (!_open && !_world.Ecs.IsFolding)
             {
+#if CUO_DEVTOOLS
+                ClassicUO.Network.Harness.NetTrace.Dispatching?.Op(operation, serial);
+
+                if (LookPrefetch.Check)
+                {
+                    LookPrefetchCheck.Op(operation, serial);
+                }
+#endif
                 return true;
             }
 
@@ -478,6 +488,18 @@ namespace ClassicUO.Game
         /// handler placed it: after its callbacks). The ECS already holds the item's values (the placement changes none), so the
         /// placement's own Sync is folded. Consumes the placement.
         /// </summary>
+        // asset_prefetch_on_packet: a worn item leaving its wearer changes the wearer's look (a dismount: the rider's on-foot
+        // actions; a weapon: the war stance), so the wearer is noted
+        private void NoteWornLeaving(Item item)
+        {
+            if (item.Layer == Layer.Invalid || item.Container == 0 || _world.Get(item.Container) is not Mobile wearer)
+            {
+                return;
+            }
+
+            LookPrefetch.Note(wearer.Serial, LookPrefetch.Kind.Mobile);
+        }
+
         public void PlaceWorldItem(in Placement placement)
         {
             Item item = placement.Item;
@@ -487,6 +509,8 @@ namespace ClassicUO.Game
             {
                 return;
             }
+
+            LookPrefetch.Note(item?.Serial ?? 0, LookPrefetch.Kind.Item);
 
             // a mobile's placement is not an item placement (it stays outstanding for its PlaceMobile)
             if (item == null || !Consume(placement))
@@ -551,6 +575,7 @@ namespace ClassicUO.Game
 
             parent = _world.Get(item.Container);
             uint serial = item.Serial;
+            NoteWornLeaving(item);
             CancelSubtreePlacements(item);
 
             using (Open(item, null))
@@ -603,6 +628,11 @@ namespace ClassicUO.Game
 
             // T9 slice 3: live lookups (both uses below reject a destroyed object)
             Item item = _world.GetItem(serial);
+
+            if (item != null && !item.IsDestroyed && item.Container != containerSerial)
+            {
+                NoteWornLeaving(item);
+            }
             Mobile asItem = SerialHelper.IsMobile(serial) ? _world.GetMobile(serial) : null;
             bool removeMobile = asItem != null && !asItem.IsDestroyed;
 
@@ -988,6 +1018,8 @@ namespace ClassicUO.Game
                 return null;
             }
 
+            LookPrefetch.Note(serial, LookPrefetch.Kind.Equip);
+
             // T9 slice B2: an attach to the wearer (one exists once the item does) that would close a loop is refused before
             // anything is created or written: the item keeps its values and its place
             {
@@ -1263,6 +1295,8 @@ namespace ClassicUO.Game
                 return;
             }
 
+            LookPrefetch.Note(owner.Serial, LookPrefetch.Kind.Equip);
+
             ClassicUO.Ecs.WorldMirror mirror = _world.Ecs.Mirror;
             mirror.BeginWornBatch(owner.Serial);
 
@@ -1333,6 +1367,7 @@ namespace ClassicUO.Game
                 }
 
                 created = true;
+                MobileFadeIn.Created(mobile);
             }
             else if (obj is Mobile m && obj.Serial == serial && Holds(m))
             {
@@ -1360,6 +1395,7 @@ namespace ClassicUO.Game
             bool isRun = (direction & Direction.Running) != 0;
             bool reset = false;
             Mobile.StepPlan step = default;
+            bool moved = false;
 
             if (!player)
             {
@@ -1382,6 +1418,7 @@ namespace ClassicUO.Game
 
                     mobile.PlanStep(x, y, z, cleanedDir, isRun, endX, endY, endZ, endDir, out step);
                     reset = !step.Accepted;
+                    moved = endX != x || endY != y;
                 }
             }
 
@@ -1408,6 +1445,13 @@ namespace ClassicUO.Game
 
                 if (created)
                 {
+                    // idle_on_spawn off: the cadence of the same serial and body that left range lately
+                    if (!IdleOnSpawn.Enabled && !e.IsNull && !player && e.HasComponent<ClassicUO.Ecs.AnimationTimer>()
+                        && _world.IdleCadence.TryRestore(serial, v.Graphic, Time.Ticks, out long idleDue))
+                    {
+                        e.GetComponent<ClassicUO.Ecs.AnimationTimer>().IdleDue = idleDue;
+                    }
+
                     if (body)
                     {
                         _world.Ecs.CommitMobileBit(mobile, ClassicUO.Ecs.MobileTraitBits.Female, isFemale); // ecs_small_fields
@@ -1431,6 +1475,12 @@ namespace ClassicUO.Game
                 else
                 {
                     mobile.ApplyStep(in step);
+
+                    // step_drain: the arrival the step pace is learned from (only with the switch or its checker on)
+                    if (step.Changes && StepDrain.Learning)
+                    {
+                        mobile.NoteStepArrival(Time.Ticks, moved, isRun, StepSystem.Mounted(mobile));
+                    }
                 }
 
                 // 4. derived state: the inputs and the clock, from the values written above
@@ -1459,6 +1509,9 @@ namespace ClassicUO.Game
             {
                 return;
             }
+
+            LookPrefetch.Note(placement.Subject?.Serial ?? 0, LookPrefetch.Kind.Mobile);
+            _world.AsyncTurn.Note(placement.Subject?.Serial ?? 0);
 
             if (mobile == null || !Consume(placement))
             {
@@ -1539,6 +1592,8 @@ namespace ClassicUO.Game
             {
                 return;
             }
+
+            LookPrefetch.Note(mobile.Serial, LookPrefetch.Kind.Mobile);
 
             bool detached = !Holds(mobile);
 
@@ -1643,6 +1698,8 @@ namespace ClassicUO.Game
                 return;
             }
 
+            LookPrefetch.Note(mobile.Serial, LookPrefetch.Kind.Mobile);
+
             bool detached = !Holds(mobile);
 
             if (detached && !IsDetachedPlayer(mobile))
@@ -1693,6 +1750,8 @@ namespace ClassicUO.Game
             {
                 return;
             }
+
+            _world.AsyncTurn.Note(mobile.Serial);
 
             if (!Holds(mobile) && !IsDetachedPlayer(mobile))
             {
@@ -1771,7 +1830,12 @@ namespace ClassicUO.Game
         /// changes; the step stays queued).
         /// </para>
         /// </summary>
-        public void CompleteStep(Mobile mobile, in Mobile.Step step, bool directionChange)
+        public void CompleteStep(Mobile mobile, in Mobile.Step step, bool directionChange) =>
+            CompleteStep(mobile, in step, directionChange, Time.Ticks);
+
+        /// <summary><see cref="CompleteStep(Mobile, in Mobile.Step, bool)"/> with the next step's start time (step_drain: where
+        /// a paced step was due; otherwise the tick).</summary>
+        public void CompleteStep(Mobile mobile, in Mobile.Step step, bool directionChange, uint stepTime)
         {
             if (mobile == null || !Admitted(nameof(CompleteStep), mobile.Serial))
             {
@@ -1799,7 +1863,6 @@ namespace ClassicUO.Game
             v.Flags = mobile.Flags;
             v.IsPlayer = ReferenceEquals(mobile, _world.Player);
             bool run = step.Run;
-            uint stepTime = Time.Ticks;
 
             Direction directionBefore = mobile.Direction;
 
@@ -1887,7 +1950,17 @@ namespace ClassicUO.Game
                 }
 #endif
 
+                SaveIdleCadence(mobile);
                 _world.RemoveMobile(serial, true);
+            }
+        }
+
+        // idle_on_spawn off: a mobile that is removed or leaves range keeps its idle cadence (IdleCadenceCache); never written while in view
+        private void SaveIdleCadence(Mobile mobile)
+        {
+            if (!IdleOnSpawn.Enabled && !ReferenceEquals(mobile, _world.Player))
+            {
+                _world.IdleCadence.Save(mobile.Serial, mobile.Graphic, mobile.Timer.IdleDue, Time.Ticks);
             }
         }
 
@@ -1932,6 +2005,7 @@ namespace ClassicUO.Game
                 }
 #endif
 
+                SaveIdleCadence(mobile);
                 _world.RemoveMobile(mobile.Serial);
             }
         }
@@ -2474,15 +2548,8 @@ namespace ClassicUO.Game
         /// </summary>
         public void InterpolateStep(Mobile mobile, sbyte x, sbyte y, sbyte z)
         {
-            if (mobile == null || !Admitted(nameof(InterpolateStep), mobile.Serial))
+            if (!PerFrameStepAdmitted(mobile, nameof(InterpolateStep)))
             {
-                return;
-            }
-
-            if (mobile.World != _world)
-            {
-                Reject(Violation.NotHeld, $"WorldWriter.InterpolateStep: 0x{mobile.Serial:X8} belongs to another World", rejected: true);
-
                 return;
             }
 
@@ -2490,6 +2557,40 @@ namespace ClassicUO.Game
             {
                 mobile.SetOffset(x, y, z);
             }
+        }
+
+        /// <summary>
+        /// step_drain: fixes the front step's duration (StepDrain) the first time the step system runs it; the queue's
+        /// removal of the step clears it. Admission as <see cref="InterpolateStep"/>.
+        /// </summary>
+        public void FixStepDuration(Mobile mobile, ushort duration)
+        {
+            if (!PerFrameStepAdmitted(mobile, nameof(FixStepDuration)))
+            {
+                return;
+            }
+
+            using (Open(mobile, null))
+            {
+                mobile.SetFrontDuration(duration);
+            }
+        }
+
+        private bool PerFrameStepAdmitted(Mobile mobile, string op)
+        {
+            if (mobile == null || !Admitted(op, mobile.Serial))
+            {
+                return false;
+            }
+
+            if (mobile.World != _world)
+            {
+                Reject(Violation.NotHeld, $"WorldWriter.{op}: 0x{mobile.Serial:X8} belongs to another World", rejected: true);
+
+                return false;
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -2775,6 +2876,10 @@ namespace ClassicUO.Game
             {
                 return;
             }
+
+            _world.AsyncTurn.Note(mobile.Serial);
+            // asset_prefetch_on_packet: the war stance is another action group
+            LookPrefetch.Note(mobile.Serial, LookPrefetch.Kind.Mobile);
 
             bool detached = !Holds(mobile);
 
@@ -3324,9 +3429,9 @@ namespace ClassicUO.Game
         // ---- funnel part 8, group 4: the player's walk (PlayerMobile.Walk)
 
         /// <summary>
-        /// <c>PlayerMobile.Walk</c>'s step request: first the admission (<see cref="AdmittedPlayerWalk"/>) and the player
-        /// check, then <c>CloseBank</c> (the caller's removals, unchanged and unscoped as before T1), then the walk queue's
-        /// writes in their old order (<c>PlanWalkStep</c> from the queue as it is now, then <c>Mobile.ApplyStep</c>: when the
+        /// <c>PlayerMobile.Walk</c>'s step request: first the admission (<see cref="Admitted"/>: a step started inside an
+        /// open operation is a nesting, rejected) and the player check, then <c>CloseBank</c> (the caller's removals,
+        /// unchanged and unscoped as before T1), then the walk queue's writes in their old order (<c>PlanWalkStep</c> from the queue as it is now, then <c>Mobile.ApplyStep</c>: when the
         /// walk starts, <c>SetAnimation(0xFF)</c> if the player was not walking and <c>LastStepTime</c>; the step; the
         /// inputs). Unfolded, as every player path. Only <c>World.Player</c> of this World walks this way; anything else is a
         /// violation, rejected (false: nothing changed, the bank stays open, and Walk returns false before the walker records
@@ -3334,10 +3439,12 @@ namespace ClassicUO.Game
         /// </summary>
         public bool QueuePlayerStep(Mobile player, int x, int y, sbyte z, Direction direction, bool run)
         {
-            if (player == null || !AdmittedPlayerWalk(player, nameof(QueuePlayerStep), out bool joined))
+            if (player == null || !Admitted(nameof(QueuePlayerStep), player.Serial))
             {
                 return false;
             }
+
+            _world.AsyncTurn.Note(player.Serial);
 
             if (player.World != _world || !ReferenceEquals(player, _world.Player))
             {
@@ -3350,7 +3457,7 @@ namespace ClassicUO.Game
             walker.CloseBank();
             walker.PlanWalkStep(x, y, z, direction, run, out Mobile.StepPlan plan);
 
-            using (joined ? default : Open(player, null))
+            using (Open(player, null))
             {
                 player.ApplyStep(in plan);
             }
@@ -3361,16 +3468,18 @@ namespace ClassicUO.Game
         /// <summary>
         /// <c>PlayerMobile.Walk</c>'s coalesced turn (three unconfirmed requests: the direction alone, no step): as
         /// <see cref="SetMobileDirection"/> (the record committed with the new direction, then DirectionCommitted unfolded for the door
-        /// check, whose Sync writes the inputs: the old turn's one push), with the walk's admission (<see cref="AdmittedPlayerWalk"/>). Only <c>World.Player</c> of this
+        /// check, whose Sync writes the inputs: the old turn's one push), admitted as every operation (<see cref="Admitted"/>). Only <c>World.Player</c> of this
         /// World; anything else is a violation, rejected. False: rejected, nothing changed (Walk then returns false and keeps
         /// its cooldown).
         /// </summary>
         public bool TurnPlayer(Mobile player, Direction direction)
         {
-            if (player == null || !AdmittedPlayerWalk(player, nameof(TurnPlayer), out bool joined))
+            if (player == null || !Admitted(nameof(TurnPlayer), player.Serial))
             {
                 return false;
             }
+
+            _world.AsyncTurn.Note(player.Serial);
 
             if (player.World != _world || !ReferenceEquals(player, _world.Player))
             {
@@ -3394,39 +3503,13 @@ namespace ClassicUO.Game
             // second inputs commit (unlike SetMobileDirection, whose 0x1B/0x21 callers it keeps as they were)
             Direction directionBefore = player.Direction;
 
-            using (joined ? default : Open(player, null))
+            using (Open(player, null))
             {
                 _world.Ecs.CommitMobile(player, in v);
                 player.DirectionCommitted(directionBefore);
             }
 
             return true;
-        }
-
-        /// <summary>
-        /// The admission of the player's walk (<see cref="QueuePlayerStep"/>, <see cref="TurnPlayer"/>), Codex audit of part 8,
-        /// P2 #1. With nothing open it is <see cref="Admitted"/>. Inside an operation it is the one documented exception to
-        /// "operations do not nest": the player's position and direction callbacks run inside the unfolded operations on the
-        /// player (<see cref="PlaceMobile"/>, <see cref="MoveMobile"/>, <see cref="CompleteStep"/>,
-        /// <see cref="MoveBoatPassenger"/>, <see cref="SetMobileDirection"/>, <see cref="TurnPlayer"/>), and a plugin's
-        /// <c>RequestMove</c> there runs <c>Player.Walk</c> synchronously (<c>PlayerMobile.OnPositionChanged</c> →
-        /// <c>Plugin.UpdatePlayerPosition</c>; the door check's packet → the plugins' send hooks). Before T1 that walk wrote at
-        /// that point; it still does: the walk joins the open operation (no scope of its own, so the outer scope, its
-        /// ownership and its deferred work stay as they are) when that operation's subject is this exact instance (and the
-        /// caller then checks it is <c>World.Player</c> of this World) and nothing is folded (the operations that fold the player run no callback).
-        /// Its writes are then the outer operation's funnel writes, and every push and Sync publishes as before T1; what the
-        /// outer operation writes after its callback is what the old code wrote after it (its commits after the callback are
-        /// the inputs from the getters and the hook Syncs from the cache, never values computed before the callback). Any
-        /// other nesting is rejected as by <see cref="Admitted"/>.
-        /// </summary>
-        private bool AdmittedPlayerWalk(Mobile player, string operation, out bool joined)
-        {
-            // the open operation's own subject, nothing folded. ClearWorld's scope has no subject, so it never matches; a
-            // removal's subject is the removed mobile, and no removal runs a position callback. The caller's player check,
-            // next and still before any side effect, rejects a subject that is not this World's player
-            joined = _open && !_world.Ecs.IsFolding && ReferenceEquals(_subject, player);
-
-            return joined || Admitted(operation, player.Serial);
         }
 
         // ---- T9 S4: the detached previews (character creation, race change)
@@ -3584,6 +3667,8 @@ namespace ClassicUO.Game
                 return;
             }
 
+            _world.IdleCadence.Clear();
+
             _placements.Clear();
 
             using (Open(null, null))
@@ -3609,16 +3694,15 @@ namespace ClassicUO.Game
         /// <c>PlayerMobile.CloseBank</c>'s removals (0x20 for the player, and the player's walk before its step): every item
         /// in the open bank removed with force (<c>World.RemoveItem(item, true)</c>, contents first, as before T1), in the
         /// bank's child order, in a scope that owns the bank and its subtree, not folded (a removal: no value of its own). The
-        /// caller then empties the bank's list, closes its gump and its Opened flag, as before. Admission as the walk's
-        /// (<see cref="AdmittedPlayerWalk"/>: <c>QueuePlayerStep</c> runs it, and a walk from the player's position or
-        /// direction callback joins the open operation on the player; the joined removal opens no scope and its subtree joins
-        /// the outer scope's), then the player check: only <c>World.Player</c> of this World; anything else is a violation,
-        /// rejected (false: nothing is removed and the caller leaves the bank open). The removed items' placements are
+        /// caller then empties the bank's list, closes its gump and its Opened flag, as before. Admitted as every operation
+        /// (<see cref="Admitted"/>: <c>QueuePlayerStep</c> runs it before its own scope opens; started inside an open
+        /// operation it is a nesting, rejected), then the player check: only <c>World.Player</c> of this World; anything else
+        /// is a violation, rejected (false: nothing is removed and the caller leaves the bank open). The removed items' placements are
         /// cancelled first.
         /// </summary>
         public bool RemoveBankContents(PlayerMobile player, Item bank)
         {
-            if (player == null || bank == null || !AdmittedPlayerWalk(player, nameof(RemoveBankContents), out bool joined))
+            if (player == null || bank == null || !Admitted(nameof(RemoveBankContents), player.Serial))
             {
                 return false;
             }
@@ -3632,7 +3716,7 @@ namespace ClassicUO.Game
 
             CancelSubtreePlacements(bank);
 
-            using (joined ? default : Open(bank, null))
+            using (Open(bank, null))
             {
 #if CUO_DEVTOOLS
                 if (FunnelCheck.Enabled)
@@ -3675,6 +3759,7 @@ namespace ClassicUO.Game
                 return;
             }
 
+            NoteWornLeaving(item);
             CancelSubtreePlacements(item);
 
             using (Open(item, null))
@@ -3705,6 +3790,8 @@ namespace ClassicUO.Game
                 return;
             }
 
+            _world.IdleCadence.Clear();
+
             using (Open(null, null))
             {
                 _clearingWorld = true;
@@ -3731,6 +3818,8 @@ namespace ClassicUO.Game
             {
                 return;
             }
+
+            _world.IdleCadence.Clear();
 
             _placements.Clear();
 

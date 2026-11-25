@@ -338,40 +338,7 @@ namespace ClassicUO.IO
             }
             else
             {
-                result = StringHelper.Cp1252ToString(slice.Slice(0, size));
-
-                if (safe)
-                {
-                    Span<char> buff = stackalloc char[256];
-                    ReadOnlySpan<char> chars = result.AsSpan();
-
-                    ValueStringBuilder sb = new ValueStringBuilder(buff);
-
-                    bool hasDoneAnyReplacements = false;
-                    int last = 0;
-                    for (int i = 0; i < chars.Length; i++)
-                    {
-                        if (!StringHelper.IsSafeChar(chars[i]))
-                        {
-                            hasDoneAnyReplacements = true;
-                            sb.Append(chars.Slice(last, i - last));
-                            last = i + 1; // Skip the unsafe char
-                        }
-                    }
-
-                    if (hasDoneAnyReplacements)
-                    {
-                        // append the rest of the string
-                        if (last < chars.Length)
-                        {
-                            sb.Append(chars.Slice(last, chars.Length - last));
-                        }
-
-                        result = sb.ToString();
-                    }
-
-                    sb.Dispose();
-                }
+                result = SpanText.GetStringCp1252(slice.Slice(0, size), safe);
             }
 
             Position += Math.Max(size + (!fixedLength && index >= 0 ? sizeT : 0), length * sizeT);
@@ -410,6 +377,28 @@ namespace ClassicUO.IO
         public string ReadUnicodeLE(int length, bool safe = false)
         {
             return ReadString(Encoding.Unicode, length, 2, safe);
+        }
+
+        // ReadUnicodeLE(length) (fixed length, not safe) decoded into destination (length + 1 chars) instead of a string;
+        // returns the number of chars written.
+        public int ReadUnicodeLE(int length, scoped Span<char> destination)
+        {
+            if (length <= 0 || Position + 2 > Length)
+            {
+                return 0;
+            }
+
+            int size = Math.Min(length * 2, Remaining);
+            ReadOnlySpan<byte> slice = _data.Slice(Position, size);
+
+            int index = MemoryMarshal.Cast<byte, char>(slice).IndexOf('\0') * 2;
+            size = index < 0 ? size : index;
+
+            int written = Encoding.Unicode.GetChars(slice.Slice(0, size), destination);
+
+            Position += Math.Max(size, length * 2);
+
+            return written;
         }
 
         public string ReadUTF8(bool safe = false)
@@ -462,35 +451,7 @@ namespace ClassicUO.IO
 
             if (safe)
             {
-                Span<char> buff = stackalloc char[256];
-                ReadOnlySpan<char> chars = result.AsSpan();
-
-                ValueStringBuilder sb = new ValueStringBuilder(buff);
-
-                bool hasDoneAnyReplacements = false;
-                int last = 0;
-                for (int i = 0; i < chars.Length; i++)
-                {
-                    if (!StringHelper.IsSafeChar(chars[i]))
-                    {
-                        hasDoneAnyReplacements = true;
-                        sb.Append(chars.Slice(last, i - last));
-                        last = i + 1; // Skip the unsafe char
-                    }
-                }
-
-                if (hasDoneAnyReplacements)
-                {
-                    // append the rest of the string
-                    if (last < chars.Length)
-                    {
-                        sb.Append(chars.Slice(last, chars.Length - last));
-                    }
-
-                    result = sb.ToString();
-                }
-
-                sb.Dispose();
+                result = StringHelper.RemoveUnsafeChars(result);
             }
 
             Position += Math.Max(size + (!fixedLength && index >= 0 ? sizeT : 0), length * sizeT);

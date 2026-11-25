@@ -25,15 +25,24 @@ namespace ClassicUO.Network
         private uint? _localIP;
         private readonly CircularBuffer _sendStream;
 
+        // net_ring (NetRings): the receive ring (main thread only) and the bounded send ring (under _sendLock), mapped on the
+        // first connection; null with the switch off or when the platform cannot map them (the CircularBuffer path then).
+        private NetRing _recvRing, _sendRing;
+        private bool _ringsTried;
+        private int _ringGeneration;
+        private int _lastRingSlice;
+        private bool _sendExhausted;
+        private bool _ringFullLogged;
+
         // The send lock. It guards _sendStream, _isCompressionEnabled as the send side reads it, the send-side cipher
         // (Encryption.Encrypt and Initialize), the send admission state below, and the send statistics: a packet is
         // encrypted and queued in one critical section, so the order the stream cipher consumed keystream is the order
         // bytes reach the socket. ProcessSend holds it while it drains the queue to the socket, and every clear or mode
-        // switch of the queue takes it. Nothing that calls out (plugin hooks, events, the Disconnected handlers) ever runs
+        // switch of the queue takes it. Nothing that calls out (events, the Disconnected handlers) ever runs
         // while it is held.
         //
         // Send admission (all under _sendLock): a send is queued only if it started in the current send epoch (the epoch
-        // is bumped by every ResetProtocolState, i.e. when a connection starts, ends or is replaced, so a send a plugin
+        // is bumped by every ResetProtocolState, i.e. when a connection starts, ends or is replaced, so a send another thread
         // began on the old connection cannot land in the new one's queue) and sends are open. They are closed from a reset
         // until the connection's handshake (cipher initialisation, seed, first login packet) has been queued in order by
         // the thread running it (BeginLoginHandshake / BeginGameHandshake ... EndHandshake); only that thread may send in
@@ -47,10 +56,6 @@ namespace ClassicUO.Network
         /// <summary>Test seam, null in production: called by <see cref="Send"/> after the outgoing hooks, before the send lock.</summary>
         internal Action BeforeSendLock;
 
-        internal delegate bool OutgoingHook(ref Span<byte> message);
-
-        /// <summary>Test seam, null in production: stands in for the plugins' outgoing hooks (<see cref="Plugin.ProcessSendPacket"/>).</summary>
-        internal OutgoingHook TestOutgoingHook;
         private SocketWrapper _socket = null;
 
 
@@ -65,6 +70,9 @@ namespace ClassicUO.Network
         public EncryptionType Load(ClientVersion clientVersion, EncryptionType encryption)
         {
             PacketsTable = new PacketsTable(clientVersion);
+#if CUO_DEVTOOLS
+            if (Harness.NetCapture.On) Harness.NetCapture.Load((uint)clientVersion);
+#endif
 
             if (encryption != 0)
             {
@@ -127,6 +135,7 @@ namespace ClassicUO.Network
 
         internal void AttachSocket(SocketWrapper socket)
         {
+            EnsureRings();
             _socket?.Dispose();
             _socket = socket;
             TransportVersion++;
@@ -179,14 +188,22 @@ namespace ClassicUO.Network
 
         private Connection _connection;
 
-        /// <summary>event_loop: wakes the main loop's wait (null with the legacy loop).</summary>
+        /// <summary>event loop: wakes the main loop's wait (null with the legacy loop).</summary>
         internal static Action SendQueuedWake;
 
         /// <summary>Bumped whenever a new socket is attached (the event loop binds each one to its wait once).</summary>
         internal int TransportVersion { get; private set; }
 
-        /// <summary>event_loop (Windows): the current socket signals <paramref name="evt"/> when readable or closed.</summary>
+        /// <summary>event loop (Windows): the current socket signals <paramref name="evt"/> when readable or closed.</summary>
         internal bool TryEventSelect(IntPtr evt) => _socket != null && _socket.TryEventSelect(evt);
+
+        /// <summary>event loop (Linux epoll, macOS kqueue): the connected socket's fd; false when there is none or on Windows.</summary>
+        internal bool TryGetPollFd(out int fd)
+        {
+            fd = -1;
+
+            return _socket != null && _socket.TryGetPollFd(out fd);
+        }
 
         /// <summary>Bumped whenever a connection starts or ends; the packet parser drops its partial data when it changes.</summary>
         public int ConnectionGeneration => Volatile.Read(ref _generation);
@@ -203,6 +220,8 @@ namespace ClassicUO.Network
             {
                 _isCompressionEnabled = false;
                 _sendStream.Clear();
+                _sendRing?.DiscardReadable();
+                _sendExhausted = false;
 #if CUO_DEVTOOLS
                 if (Diagnostics.On) _diagWritten = _diagQueued;
 #endif
@@ -245,8 +264,22 @@ namespace ClassicUO.Network
             Terminate(SocketError.ProtocolNotSupported);
         }
 
+        /// <summary>
+        /// Why the client dropped the last connection, for the player (span_reader: a packet a handler could not read), or
+        /// null. Set before the Disconnected handlers run; cleared by the next Connect.
+        /// </summary>
+        public string DisconnectReason { get; private set; }
+
+        /// <summary>A packet could not be read (span_reader): drop the connection with a reason shown to the player.</summary>
+        internal void ProtocolError(string reason)
+        {
+            DisconnectReason = reason;
+            Terminate(SocketError.ProtocolNotSupported);
+        }
+
         public void Connect(string ip, ushort port)
         {
+            DisconnectReason = null;
             ResetProtocolState();
             ResetStatistics();
 
@@ -259,6 +292,18 @@ namespace ClassicUO.Network
                 throw new UriFormatException($"NetClient::Connect() invalid Uri {addr}");
 
             Log.Trace($"Connecting to {uri}");
+#if CUO_DEVTOOLS
+            if (Harness.NetCapture.On) Harness.NetCapture.Connect();
+
+            if (Harness.NetReplay.Active)
+            {
+                // net-rework harness: the n-th connection reads the capture's n-th stream
+                AttachSocket(Harness.NetReplay.NextSocket());
+                _socket.Connect(uri);
+
+                return;
+            }
+#endif
 
             AttachSocket(new TcpSocketWrapper());
             _socket.Connect(uri);
@@ -266,11 +311,24 @@ namespace ClassicUO.Network
 
         public void Disconnect()
         {
+#if CUO_DEVTOOLS
+            if (Harness.NetCapture.On) Harness.NetCapture.Disconnect();
+#endif
             _connection?.Retire();
             ResetProtocolState();
             ResetStatistics();
             _socket?.Disconnect();
         }
+
+#if CUO_DEVTOOLS
+        /// <summary>net-rework harness (headless replay): a new connection on <paramref name="socket"/>, as Connect starts one.</summary>
+        internal void AttachReplaySocket(SocketWrapper socket)
+        {
+            ResetProtocolState();
+            ResetStatistics();
+            AttachSocket(socket);
+        }
+#endif
 
         private void ResetStatistics()
         {
@@ -309,6 +367,7 @@ namespace ClassicUO.Network
                 Encryption?.Initialize(false, seed);
                 _isCompressionEnabled = true;
                 _sendStream.Clear();
+                _sendRing?.DiscardReadable();
 #if CUO_DEVTOOLS
                 if (Diagnostics.On) _diagWritten = _diagQueued;
 #endif
@@ -322,7 +381,7 @@ namespace ClassicUO.Network
         }
 
         /// <summary>
-        /// The handshake packets are queued in order: ordinary sends (other threads, plugins) are admitted again. Does nothing
+        /// The handshake packets are queued in order: ordinary sends (other threads) are admitted again. Does nothing
         /// if the connection was reset or replaced since <see cref="BeginLoginHandshake"/> / <see cref="BeginGameHandshake"/>.
         /// </summary>
         public void EndHandshake(int token)
@@ -341,7 +400,7 @@ namespace ClassicUO.Network
                     _handshakeThread = 0;
                 }
 
-                // sends other threads (or a plugin's outgoing hook, re-entrantly) made during the handshake follow it, in order
+                // sends other threads made during the handshake follow it, in order
                 foreach (var (data, skipEncryption) in _deferred)
                 {
                     EnqueueLocked(data, skipEncryption);
@@ -353,9 +412,6 @@ namespace ClassicUO.Network
 
         private const int MaxDeferredSends = 256;
         private readonly List<(byte[] Data, bool SkipEncryption)> _deferred = new List<(byte[], bool)>();
-
-        // True while this thread is inside the outgoing plugin hooks of a Send: a Send made then is a re-entrant injection.
-        [ThreadStatic] private static int t_inSendHook;
 
         /// <summary>Sends dropped because their connection had ended or been replaced (a stale epoch).</summary>
         public int DroppedStaleSends => Volatile.Read(ref _droppedStale);
@@ -399,13 +455,30 @@ namespace ClassicUO.Network
             }
 #endif
             PacketLogger.Default?.Log(message, true);
+#if CUO_DEVTOOLS
+            if (Harness.NetHarness.On)
+            {
+                if (Harness.NetCapture.On) Harness.NetCapture.Outbound(message);
+                if (Harness.NetReplay.Active) Harness.NetReplay.Sent(message[0]);
+            }
+#endif
 
             if (!skipEncryption)
             {
                 Encryption?.Encrypt(!_isCompressionEnabled, message, message, message.Length);
             }
 
-            _sendStream.Enqueue(message);
+            if (_sendRing != null)
+            {
+                if (!EnqueueRingLocked(message))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                _sendStream.Enqueue(message);
+            }
 
             Statistics.TotalBytesSent += (uint)message.Length;
             Statistics.TotalPacketsSent++;
@@ -417,6 +490,7 @@ namespace ClassicUO.Network
             {
                 _isCompressionEnabled = true;
                 _sendStream.Clear();
+                _sendRing?.DiscardReadable();
 #if CUO_DEVTOOLS
                 if (Diagnostics.On) _diagWritten = _diagQueued;
 #endif
@@ -444,6 +518,13 @@ namespace ClassicUO.Network
         /// <summary>Bytes the socket had ready (the kernel receive queue) when the drain started (FrameStats runs only).</summary>
         public int LastDrainAvailable { get; private set; }
 
+        /// <summary>Which cap ended the last <see cref="Drain"/> with bytes still queued on the socket: 0 none, 1 bytes, 2 packets,
+        /// 3 time (FrameStats runs only).</summary>
+        public int LastDrainCap { get; private set; }
+
+        /// <summary>The socket's available bytes after the last <see cref="Drain"/> when a cap ended it (0 otherwise; FrameStats runs only).</summary>
+        public int LastDrainRemaining { get; private set; }
+
         /// <summary>Raw bytes read by the last <see cref="Drain"/>.</summary>
         public int LastDrainBytes { get; private set; }
 
@@ -462,11 +543,24 @@ namespace ClassicUO.Network
             long diagStart = Diagnostics.On ? Stopwatch.GetTimestamp() : 0;
             bool diagTimeCap = false;
 #endif
+#if CUO_DEVTOOLS
+            if (Harness.NetReplay.Active)
+            {
+                // net-rework harness: a replay frame reads everything released for it, so the packets each frame dispatches
+                // do not depend on how the reads were cut or how long they took
+                maxBytes = int.MaxValue;
+                maxPackets = int.MaxValue;
+                maxMs = 0;
+            }
+#endif
             LastDrainAvailable = 0;
             LastDrainBytes = 0;
             LastDrainSlices = 0;
+            LastDrainCap = 0;
+            LastDrainRemaining = 0;
 
             var packets = 0;
+            var capTime = false;
             var start = maxMs > 0 ? Stopwatch.GetTimestamp() : 0;
             var sinkCalled = false;
 
@@ -486,10 +580,12 @@ namespace ClassicUO.Network
 #if CUO_DEVTOOLS
                     diagTimeCap = true;
 #endif
+                    capTime = true;
+
                     break;
                 }
 
-                if (!ReadSlice(out var raw, out var data))
+                if (!ReadSlice(out var raw, out var data, out var decoded))
                 {
                     // An empty read only ends the connection if it was made after the close had been seen: a receive task
                     // enqueues its last frame and then reports the close, so a read that was empty a moment earlier can
@@ -515,7 +611,7 @@ namespace ClassicUO.Network
                 LastDrainBytes += raw;
                 LastDrainSlices++;
 
-                if (data.Count > 0)
+                if (decoded > 0)
                 {
                     packets += sink(data);
                     sinkCalled = true;
@@ -534,10 +630,27 @@ namespace ClassicUO.Network
                 Terminate(closing.Error, closing);
             }
 
+            if (_socket != null && !emptied && (TrackAvailable || FrameStats.On))
+            {
+                // a drain that stopped at a cap with data still queued: how often a busy scene chunks packet processing (FrameStats net_cap_*)
+                int cap = capTime ? 3 : LastDrainBytes >= maxBytes ? 1 : packets >= maxPackets ? 2 : 0;
+
+                if (cap != 0)
+                {
+                    int waiting = _socket.Available;
+
+                    if (waiting > 0)
+                    {
+                        LastDrainCap = cap;
+                        LastDrainRemaining = waiting;
+                    }
+                }
+            }
+
             if (!sinkCalled)
             {
-                // The parser also owns the plugin queue (packets plugins inject), which has to be worked every frame whether
-                // or not the socket had anything: pump it with an empty slice. This is inside the frame's time budget too.
+                // Pumped with an empty slice even when the socket had nothing, so the parser drops a stale stream as soon as
+                // the connection changes. This is inside the frame's time budget too.
                 packets += sink(ArraySegment<byte>.Empty);
             }
 
@@ -554,13 +667,15 @@ namespace ClassicUO.Network
         /// <summary>One slice, for callers that do not drain (kept for compatibility). Empty when nothing is ready.</summary>
         public ArraySegment<byte> CollectAvailableData()
         {
-            return ReadSlice(out _, out var data) ? data : ArraySegment<byte>.Empty;
+            return ReadSlice(out _, out var data, out _) ? data : ArraySegment<byte>.Empty;
         }
 
         // False when nothing was read (empty socket, close, error); true with the decoded slice otherwise (possibly empty).
-        private bool ReadSlice(out int rawBytes, out ArraySegment<byte> data)
+        // net_ring: data stays empty and the slice is in the receive ring (decoded = its length).
+        private bool ReadSlice(out int rawBytes, out ArraySegment<byte> data, out int decoded)
         {
             rawBytes = 0;
+            decoded = 0;
             data = ArraySegment<byte>.Empty;
 
             if (_socket == null || _connection is { Retired: true })
@@ -570,7 +685,28 @@ namespace ClassicUO.Network
 
             try
             {
-                var size = _socket.Read(_compressedBuffer);
+                int limit = _compressedBuffer.Length;
+
+                if (_recvRing != null)
+                {
+                    SyncRing();
+                    int room = _recvRing.WritableBytes;
+                    // a compressed byte decodes to at most 4 (NetRingTests): read only what is sure to fit
+                    limit = Math.Min(limit, _isCompressionEnabled ? room / 4 : room);
+
+                    if (limit <= 0)
+                    {
+                        if (!_ringFullLogged)
+                        {
+                            _ringFullLogged = true;
+                            Log.Warn($"[net-ring] receive ring full ({_recvRing.ReadableBytes} bytes unread): reading stops for this frame");
+                        }
+
+                        return false;
+                    }
+                }
+
+                var size = limit < _compressedBuffer.Length ? _socket.Read(_compressedBuffer, limit) : _socket.Read(_compressedBuffer);
 #if CUO_DEVTOOLS
                 if (Diagnostics.On && size > 0) DiagReadTimestamp = Stopwatch.GetTimestamp();
 #endif
@@ -587,8 +723,19 @@ namespace ClassicUO.Network
                 var span = _compressedBuffer.AsSpan(0, size);
 
                 ProcessEncryption(span);
+#if CUO_DEVTOOLS
+                if (Harness.NetCapture.On) Harness.NetCapture.Inbound(span, _isCompressionEnabled);
+#endif
+
+                if (_recvRing != null)
+                {
+                    decoded = DecodeIntoRing(span);
+
+                    return decoded >= 0;
+                }
 
                 data = DecompressBuffer(segment);
+                decoded = data.Count;
 
                 return true;
             }
@@ -623,6 +770,7 @@ namespace ClassicUO.Network
         public void Flush()
         {
             ProcessSend();
+            ProcessSendExhausted();
 
             lock (_sendLock)
             {
@@ -630,10 +778,10 @@ namespace ClassicUO.Network
             }
         }
 
-        public void Send(Span<byte> message, bool ignorePlugin = false, bool skipEncryption = false)
+        public void Send(Span<byte> message, bool skipEncryption = false)
         {
-            // The connection this send belongs to, taken first: before the connection check and before any plugin callback
-            // runs (see _sendLock), so a sender paused anywhere up to the lock cannot adopt a replacement connection.
+            // The connection this send belongs to, taken first, before the connection check (see _sendLock), so a sender
+            // paused anywhere up to the lock cannot adopt a replacement connection.
             var epoch = Volatile.Read(ref _sendEpoch);
 
             if (!IsConnected || message.IsEmpty)
@@ -641,36 +789,15 @@ namespace ClassicUO.Network
                 return;
             }
 
-            if (!ignorePlugin)
-            {
-                bool allowed;
-                t_inSendHook++;
-
-                try
-                {
-                    allowed = TestOutgoingHook != null ? TestOutgoingHook(ref message) : Plugin.ProcessSendPacket(ref message);
-                }
-                finally
-                {
-                    t_inSendHook--;
-                }
-
-                if (!allowed)
-                {
-                    return;
-                }
-            }
-
-            if (message.IsEmpty)
-                return;
-
-            BeforeSendLock?.Invoke(); // test seam: where a plugin thread can be paused between its hooks and the lock
+            BeforeSendLock?.Invoke(); // test seam: where a sender can be paused between its epoch read and the lock
 
             var id = message[0];
-            var reentrant = t_inSendHook > 0; // made from inside an outgoing hook of another Send on this thread
             var dropped = false;
+#if CUO_DEVTOOLS
+            if (Loop.LoopIdleCheck.On) Loop.LoopIdleCheck.Send(id);
+#endif
 
-            // Encrypt and enqueue as one step (see _sendLock): with two senders (main thread and a plugin thread) the cipher
+            // Encrypt and enqueue as one step (see _sendLock): with two senders (the main thread and another thread) the cipher
             // would otherwise advance in one order and the bytes be queued in another, and the server could not decrypt.
             lock (_sendLock)
             {
@@ -679,14 +806,14 @@ namespace ClassicUO.Network
                     _droppedStale++; // its connection ended or was replaced
                     dropped = true;
                 }
-                else if (_sendOpen || (_handshakeThread == Environment.CurrentManagedThreadId && !reentrant))
+                else if (_sendOpen || (_handshakeThread == Environment.CurrentManagedThreadId))
                 {
                     EnqueueLocked(message, skipEncryption);
                 }
                 else if (_deferred.Count < MaxDeferredSends)
                 {
-                    // Ahead of the handshake's own packets (another thread, or a plugin hook injecting while the handshake
-                    // thread sends the login packet): held back and queued in order when the handshake ends.
+                    // Ahead of the handshake's own packets (another thread, while the handshake thread sends the login
+                    // packet): held back and queued in order when the handshake ends.
                     _deferred.Add((message.ToArray(), skipEncryption));
                     _deferredTotal++;
                 }
@@ -697,7 +824,7 @@ namespace ClassicUO.Network
                 }
             }
 
-            // event_loop: sends after the end-of-Update flush (including Draw hooks on the main thread) must end the next
+            // event loop: sends after the end-of-Update flush (including Draw hooks on the main thread) must end the next
             // wait too. The auto-reset wake is sticky. Read once: OnExiting may clear it concurrently.
             var wake = Volatile.Read(ref SendQueuedWake);
 
@@ -711,6 +838,195 @@ namespace ClassicUO.Network
                 NoteDrop(epoch != Volatile.Read(ref _sendEpoch) ? "stale connection" : "handshake queue full", id);
             }
         }
+
+        /// <summary>net_ring: the receive ring (null: the CircularBuffer path).</summary>
+        internal NetRing ReceiveRing => _recvRing;
+
+        /// <summary>net_ring: the bytes the last read added to the receive ring (taken once, for the checker shadow).</summary>
+        internal Span<byte> TakeRingSlice()
+        {
+            int n = _lastRingSlice;
+            _lastRingSlice = 0;
+
+            if (n == 0 || _recvRing == null)
+            {
+                return Span<byte>.Empty;
+            }
+
+            Span<byte> all = _recvRing.GetReadSpan();
+
+            return all.Slice(Math.Max(0, all.Length - n));
+        }
+
+        /// <summary>net_ring: a new connection (or the end of one) drops what the ring still holds of the old stream.</summary>
+        internal void SyncRing()
+        {
+            int generation = Volatile.Read(ref _generation);
+
+            if (_ringGeneration != generation)
+            {
+                _ringGeneration = generation;
+                _lastRingSlice = 0;
+                _recvRing.DiscardReadable();
+            }
+        }
+
+        private void EnsureRings()
+        {
+            if (_ringsTried || !NetRings.On)
+            {
+                return;
+            }
+
+            _ringsTried = true;
+            NetRing recv = NetRings.Create(NetRings.ReceiveSizeOverride ?? NetRings.ReceiveSize, "receive");
+            NetRing send = recv == null ? null : NetRings.Create(NetRings.SendSizeOverride ?? NetRings.SendSize, "send");
+
+            if (send == null)
+            {
+                recv?.Dispose();
+
+                return;
+            }
+
+            _recvRing = recv;
+            _ringGeneration = Volatile.Read(ref _generation);
+
+            lock (_sendLock)
+            {
+                _sendRing = send;
+            }
+        }
+
+        // the decoded slice goes straight into the ring: -1 when the Huffman stream is broken (the connection is ended)
+        private int DecodeIntoRing(Span<byte> raw)
+        {
+            Span<byte> dest = _recvRing.GetWriteSpan();
+            int size = raw.Length;
+
+            if (!_isCompressionEnabled)
+            {
+                raw.CopyTo(dest);
+            }
+            else
+            {
+                size = Math.Min(dest.Length, BUFF_SIZE);
+
+                if (!_huffman.Decompress(raw, dest, ref size))
+                {
+                    Terminate(SocketError.SocketError);
+
+                    return -1;
+                }
+            }
+
+            _recvRing.CommitWrite(size);
+            _lastRingSlice = size;
+
+            return size;
+        }
+
+        // net_ring, under _sendLock: a packet that does not fit flushes the ring in place first; still no room (the socket
+        // took nothing within its 5 s budget, or failed) marks the connection exhausted, which the next Flush ends.
+        private bool EnqueueRingLocked(Span<byte> message)
+        {
+            if (_sendExhausted)
+            {
+                return false;
+            }
+
+            if (message.Length > _sendRing.WritableBytes)
+            {
+                try
+                {
+                    FlushRingLocked();
+                }
+                catch (Exception e)
+                {
+                    Log.Error($"[net] send failed while the send ring was full: {e.Message}");
+                }
+            }
+
+            if (message.Length > _sendRing.WritableBytes)
+            {
+                _sendExhausted = true;
+
+                return false;
+            }
+
+            message.CopyTo(_sendRing.GetWriteSpan());
+            _sendRing.CommitWrite(message.Length);
+#if CUO_DEVTOOLS
+            if (NetRings.CheckOn) _sendStream.Enqueue(message);
+#endif
+
+            return true;
+        }
+
+        private void FlushRingLocked()
+        {
+            while (_sendRing.ReadableBytes > 0)
+            {
+                Span<byte> pending = _sendRing.GetReadSpan();
+#if CUO_DEVTOOLS
+                long diagSendStart = Diagnostics.On ? Stopwatch.GetTimestamp() : 0;
+#endif
+                _socket.Send((ReadOnlySpan<byte>)pending);
+#if CUO_DEVTOOLS
+                if (Diagnostics.On)
+                {
+                    Diagnostics.PingWrite(Statistics, _diagWritten, _diagWritten + pending.Length, diagSendStart, Stopwatch.GetTimestamp());
+                    _diagWritten += pending.Length;
+                }
+
+                if (NetRings.CheckOn)
+                {
+                    CheckSent(pending);
+                }
+#endif
+                _sendRing.CommitRead(pending.Length);
+            }
+        }
+
+        private void ProcessSendExhausted()
+        {
+            bool exhausted;
+
+            lock (_sendLock)
+            {
+                exhausted = _sendExhausted;
+            }
+
+            if (exhausted)
+            {
+                Log.Error("[net] send buffer exhausted: the socket took no data within its 5 s budget; dropping the connection");
+                DisconnectReason = "Send buffer exhausted";
+                Terminate(SocketError.NoBufferSpaceAvailable);
+            }
+        }
+#if CUO_DEVTOOLS
+
+        // net_ring checker: the CircularBuffer queue as a shadow of the send ring; every flushed byte must match it
+        private void CheckSent(ReadOnlySpan<byte> sent)
+        {
+            NetRings.CheckedSends++;
+
+            while (!sent.IsEmpty)
+            {
+                int n = _sendStream.Dequeue(_sendingBuffer, 0, Math.Min(sent.Length, _sendingBuffer.Length));
+
+                if (n <= 0 || !sent.Slice(0, n).SequenceEqual(_sendingBuffer.AsSpan(0, n)))
+                {
+                    NetRings.Mismatch($"send: {sent.Length} bytes flushed from the ring did not match the shadow queue ({_sendStream.Length} left)");
+                    _sendStream.Clear();
+
+                    return;
+                }
+
+                sent = sent.Slice(n);
+            }
+        }
+#endif
 
         private void ProcessEncryption(Span<byte> buffer)
         {
@@ -729,7 +1045,12 @@ namespace ClassicUO.Network
             {
                 lock (_sendLock)
                 {
-                    while (_sendStream.Length > 0)
+                    if (_sendRing != null)
+                    {
+                        FlushRingLocked();
+                    }
+
+                    while (_sendRing == null && _sendStream.Length > 0)
                     {
                         var read = _sendStream.Dequeue(_sendingBuffer, 0, _sendingBuffer.Length);
 

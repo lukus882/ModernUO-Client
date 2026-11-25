@@ -20,7 +20,7 @@ namespace ClassicUO.Game.UI.Controls
             WantUpdateSize = false;
         }
 
-        public StaticPic(List<string> parts)
+        public StaticPic(GumpArgs parts)
             : this(
                 UInt16Converter.Parse(parts[3]),
                 parts.Count > 4 ? UInt16Converter.Parse(parts[4]) : (ushort)0
@@ -67,20 +67,7 @@ namespace ClassicUO.Game.UI.Controls
             if (texture != null)
             {
                 var sourceRectangle = artInfo.UV;
-                renderLists.AddGumpWithAtlas
-                (
-                    (batcher) =>
-                    {
-                        batcher.Draw(
-                            texture,
-                            new Rectangle(x, y, Width, Height),
-                            sourceRectangle,
-                            hueVector,
-                            layerDepth
-                        );
-                        return true;
-                    }
-                );
+                renderLists.AddGumpWithAtlas(GumpCommand.Sprite(texture, new Rectangle(x, y, Width, Height), sourceRectangle, hueVector, layerDepth));
             }
 
             return base.AddToRenderLists(renderLists, x, y, ref layerDepthRef);

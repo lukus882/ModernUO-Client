@@ -31,7 +31,19 @@ namespace ClassicUO.Configuration
         [JsonPropertyName("settings_version")] public int SettingsVersion { get; set; } = CurrentSettingsVersion;
 
         // New objects carry the current version; files without a version predate all migrations.
-        void IJsonOnDeserializing.OnDeserializing() => SettingsVersion = 0;
+        void IJsonOnDeserializing.OnDeserializing()
+        {
+            SettingsVersion = 0;
+
+            // A saved file keeps what it says: a tier key it lacks reads off, as before the Medium default for new installs.
+            foreach (GraphicsTiers.Row row in GraphicsTiers.Rows)
+            {
+                row.Set(this, false);
+            }
+        }
+
+        // New installs start on the Medium graphics preset (owner 2026-11-23); the preset is not saved, it is read back from the rows.
+        public Settings() => GraphicsTiers.Apply(this, QualityTier.Medium);
 
         internal bool Migrate()
         {
@@ -76,12 +88,18 @@ namespace ClassicUO.Configuration
         // 0 = uncapped
         [JsonPropertyName("fps")] public int FPS { get; set; } = 0;
 
-        [JsonPropertyName("vsync")] public bool VSync { get; set; }
+        // On for a new settings.json (owner, 2026-11-19); a saved "vsync": false is kept.
+        [JsonPropertyName("vsync")] public bool VSync { get; set; } = true;
 
         [JsonPropertyName("screen_scale")] public float ScreenScale { get; set; } = 1f;
 
         [JsonConverter(typeof(NullablePoint2Converter))] [JsonPropertyName("window_position")] public Point? WindowPosition { get; set; }
         [JsonConverter(typeof(NullablePoint2Converter))] [JsonPropertyName("window_size")] public Point? WindowSize { get; set; }
+
+        // The monitor the window opens on: an SDL display index (0-based) or a display name (or part of one); the -display
+        // argument sets it. Empty: window_position alone decides. An index or name that matches nothing opens on the primary
+        // (WindowPlacement).
+        [JsonPropertyName("window_display")] public string WindowDisplay { get; set; }
 
         [JsonPropertyName("is_win_maximized")] public bool IsWindowMaximized { get; set; } = true;
 
@@ -97,6 +115,7 @@ namespace ClassicUO.Configuration
 
         [JsonPropertyName("login_music_volume")] public int LoginMusicVolume { get; set; } = 70;
 
+        // not read: GameController runs with IsFixedTimeStep = false; only the -fixed_time_step argument writes the key
         [JsonPropertyName("fixed_time_step")] public bool FixedTimeStep { get; set; } = true;
 
         [JsonPropertyName("run_mouse_in_separate_thread")]
@@ -112,6 +131,10 @@ namespace ClassicUO.Configuration
         // (WorldRendererOverride). RendererSelection decides at startup; WorldRenderer below is the result.
         [JsonPropertyName("world_renderer")] public string WorldRendererSetting { get; set; } = "auto";
 
+        // gpu_force_point: the Gpu world samples with the point sampler at every scale instead of sharp-bilinear (a diagnostic
+        // for tile grid lines; logged in [render-info], GameControllerRenderInfo). Default off.
+        [JsonPropertyName("gpu_force_point")] public bool GpuForcePoint { get; set; }
+
         /// <summary>-worldrenderer auto|gpu|legacy: this run only, never saved.</summary>
         [JsonIgnore] public static string WorldRendererOverride { get; set; }
 
@@ -122,38 +145,13 @@ namespace ClassicUO.Configuration
 
         [JsonIgnore] public bool UseGpuWorldRenderer => string.Equals(WorldRenderer, "gpu", StringComparison.OrdinalIgnoreCase);
 
-        [JsonPropertyName("render_view_reuse")] public bool RenderViewReuse { get; set; }
-        [JsonPropertyName("upload_skip_unchanged")] public bool UploadSkipUnchanged { get; set; }
-
-        // Gpu world renderer: the per-frame world prepare skips baked land and statics that need no per-frame work
-        // (GameSceneGpuPrepare). Off = the full walk, as Legacy does it.
-        [JsonPropertyName("gpu_prepare_skip_baked")] public bool GpuPrepareSkipBaked { get; set; } = true;
-
-        // Gpu world renderer, with gpu_prepare_skip_baked: settled ground items' sprites are cached per
-        // chunk and their tiles left out of the walk (W4, GameSceneGpuItemCache). Off = every item walked and extracted.
-        [JsonPropertyName("gpu_prepare_item_cache")] public bool GpuPrepareItemCache { get; set; } = true;
-
-        // E7, with gpu_prepare_item_cache: a tile whose other unbaked objects are items the cache can't hold (animated,
-        // corpses, fading, with text...) is still served; those items are walked alone, in tile order. Off = such tiles are
-        // walked in full.
-        [JsonPropertyName("gpu_prepare_item_cache_mixed")] public bool GpuPrepareItemCacheMixed { get; set; } = true;
-
-        // E6, with gpu_prepare_item_cache: graphic effects (GameEffect) on a tile no longer keep its items out of the cache, and
-        // a moving effect crossing tiles no longer re-extracts the chunk's items. A served tile's effects are walked alone,
-        // in tile order. Off = a tile holding an effect is walked in full and every effect move re-extracts its chunk.
-        [JsonPropertyName("gpu_prepare_item_cache_effects")] public bool GpuPrepareItemCacheEffects { get; set; } = true;
-
-        // pa-gpusig, with gpu_prepare_item_cache: a served tile's cached items are trusted while their chunk's render generation
-        // (GpuItemGen.Touch: the WorldWriter commits, text, boat offsets, object handles) is unchanged and the tile was served in
-        // every pass since it was checked; otherwise their signatures are compared as before. Off = every served item's
-        // signature is rebuilt and compared every frame. CUO_GPU_SIG_CHECK=1 compares both decisions at every use.
-        [JsonPropertyName("gpu_prepare_item_cache_gen")] public bool GpuPrepareItemCacheGen { get; set; }
 
         // B8: the UI pass records its draws and leaves the UI targets untouched when they match the last frame's exactly; the
         // cursor goes over a kept copy of the UI (GameController.DrawUiCached). Off = the UI drawn every frame.
         [JsonPropertyName("ui_gump_dirty")] public bool UiGumpDirty { get; set; }
+        // a text control keeps the glyph quads of its last draw and reuses them while its layout, atlas, width, font, style,
+        // hue and cell are unchanged. CUO_TEXT_QUAD_CHECK=1 compares them with a fresh build. Default off.
         [JsonPropertyName("text_quad_cache")] public bool TextQuadCache { get; set; }
-        [JsonPropertyName("ui_render_cache")] public bool UiRenderCache { get; set; } = true;
 
         // A minimized window skips world prepare, draw and present (GameController.Update); packets, update and audio keep running.
         // Not an ECS path, so there is no CUO_*_CHECK checker: nothing old to compare against, the draw is simply not run.
@@ -165,47 +163,204 @@ namespace ClassicUO.Configuration
         // sleep. Not measured yet, so default off.
         [JsonPropertyName("throttle_update_when_inactive")] public bool ThrottleUpdateWhenInactive { get; set; }
 
-        // evloop-1 arm A (Windows): between frames the main loop waits once, with MsgWaitForMultipleObjectsEx, for the socket
-        // (WSAEventSelect), window messages, a wake, or a high-resolution timer at the next deadline (draw, queued action,
-        // player step, or event_loop_max_wait_ms), instead of skipping the draw and sleeping 1 ms. Falls back to the legacy loop
-        // off Windows, when the wait probe fails, and while late wakes back it off. Not an ECS path: no CUO_*_CHECK checker;
-        // CUO_LOOP_STATS=1 measures both loops. Read every frame (CUO_EVENT_LOOP=1|0 overrides it in developer builds).
-        // Default off.
-        [JsonPropertyName("event_loop")] public bool EventLoop { get; set; }
-
         // M1: uncapped, vsync off, without inactive FPS reduction: skip Draw and Present until the display's next deadline.
         // Explicit FPS caps and inactive/minimized policies keep precedence. Unknown refresh uses the original path.
         [JsonPropertyName("present_at_display_rate")] public bool PresentAtDisplayRate { get; set; } = true;
 
-        // event_loop: the longest wait without an Update, for timers the loop does not track (plugin ticks, macros, audio
-        // streaming). 16 ms keeps Update at 60 Hz or more; a larger value saves wake-ups on idle clients
-        // (CUO_EVENT_LOOP_MAX_WAIT_MS overrides it in developer builds).
+        // vsync-poc: with vsync on (fps 0, window active, event loop) the display-rate schedule and present on change run as
+        // for vsync off: unchanged frames skip Draw and Present and the loop waits for the next change instead of blocking in
+        // Present every vblank. Off: vsync draws every tick. CUO_VSYNC_PRESENT_CHECK logs the presents it skips. Default on after
+        // quiet-1119 (bench-000921/922: quiet idle CPU 55-90 -> 9-19 ms/s, ping RTT p50 5.9 -> 0.12 ms, both renderers).
+        [JsonPropertyName("vsync_present_on_change")] public bool VsyncPresentOnChange { get; set; } = true;
+
+        // motion_above_display_rate: with present on change and a present that does not wait for the vblank (vsync off, or
+        // vsync_mailbox), frames while something moves present at three times the display rate. Presenting exactly at the
+        // display rate without the vblank, the frame that lands near a refresh's scanout is shown twice or skipped depending on
+        // a fraction of a millisecond of wake jitter; with the drift between the client's clock and the panel this comes and
+        // goes as judder while walking (FramePacingSimulationTests). An idle screen still presents on change. Costs up to three
+        // times the draws while moving. CUO_MOTION_RATE_CHECK logs the extra draws against the display-rate decision. Default off.
+        [JsonPropertyName("motion_above_display_rate")] public bool MotionAboveDisplayRate { get; set; }
+
+        // vsync-mailbox: vsync on presents in mailbox mode where FNA3D's SDL_GPU driver and the window support it (no tearing,
+        // no queued frames; Present does not block), else in normal vsync. In mailbox mode the display-rate schedule and present
+        // on change run as for vsync off. The Options menu shows the mode in force. Was default on after quiet-1119 (bench-000919/920:
+        // idle CPU 68-90 -> 9-22 ms/s, walking 70-84 -> 25-37, ping RTT p50 5.9-7.5 -> 0.12 ms, both renderers).
+        // Default off since 2026-11-22 (owner): mailbox at the display rate judders as presents drift against scanout (bg/frame-pacing
+        // simulation); FIFO with present on change and the deadline fix measured similar idle CPU. Mailbox stays opt-in.
+        [JsonPropertyName("vsync_mailbox")] public bool VsyncMailbox { get; set; } = false;
+
+        // The event loop (GameController.EventLoopWait; Windows, and Linux with event_loop_linux) waits between frames for the socket, window messages, a wake
+        // or the next deadline. This is its longest wait without an Update, for timers the loop does not track (macros,
+        // audio streaming). 16 ms keeps Update at 60 Hz or more; a larger value saves wake-ups on idle clients.
         [JsonPropertyName("event_loop_max_wait_ms")] public int EventLoopMaxWaitMs { get; set; } = 16;
 
-        // evloop-2: with event_loop and the display-rate cap active, present when something may have changed instead of on a
-        // fixed display grid, rate-limited from the last present: a net, input or wake, a due timer, mobile/boat motion or
-        // effects present one display interval after the last present, or at once when the screen has been idle that long.
-        // With no change the screen is redrawn every event_loop_idle_redraw_ms for the discrete animations the loop does not
-        // track. The socket is also drained and dispatched (and sends flushed) right after Present, before the wait, so a reply
-        // that arrives during Draw is handled without a wake and a new Update (never between Draw and Present, where a handler
-        // could change the scene). CUO_PRESENT_CHANGE_CHECK=1 shadows the grid.
+        // loop-idle: the event loop gathers the non-visual work Update polls (LoopDue: use queue, delayed click, music refill,
+        // driver waits, the ping; input held, a macro, pending decodes and OPL requests keep the cadence above) and, when none
+        // of it polls, waits until the next known deadline, at most event_loop_idle_max_wait_ms, instead of at most
+        // event_loop_max_wait_ms. Out of game the cadence above stays. CUO_LOOP_IDLE_CHECK reports deadlines served late. Off:
+        // unchanged. Default on after quiet-1119 (bench-000923/924: quiet idle loops/s 63 -> 7, CPU about halved on Gpu; ping
+        // unchanged within ~20 us; busy and walking unchanged).
+        [JsonPropertyName("event_loop_idle_wait")] public bool EventLoopIdleWait { get; set; } = true;
+
+        [JsonPropertyName("event_loop_idle_max_wait_ms")] public int EventLoopIdleMaxWaitMs { get; set; } = 250;
+
+        // gpu-popin-2: a frame presented with a missing sprite or chunk while a load is pending (Gpu: the view was not ready
+        // or held; Legacy: decodes pending) is followed by a present as soon as a worker load completes (AssetWake: art,
+        // texmap, gump and animation decodes, Gpu page loads and chunk bakes wake the event-loop wait and count as a visual
+        // change), with a fallback deadline (AssetWake.FallbackMs). CUO_ASSET_WAKE_CHECK=1 counts completed loads still
+        // missing and presents later than one display interval after a completion. CUO_ASSET_READY_WAKE=1|0 overrides it
+        // in developer builds. Default off.
+        [JsonPropertyName("asset_ready_wake")] public bool AssetReadyWake { get; set; }
+
+        // gpu-popin-2: while the player moves, one chunk ring beyond the draw range on the side it moves to is requested
+        // ahead: the client's chunk loads (Map.RequestRing, after the visible chunks, inside the chunk budget) and the Gpu
+        // world's static art pages (WorldRenderer.PrefetchRing, only while no visible page waits, at most 2 pages a frame;
+        // the page LRU keeps its layer budget). Counted by the [popin] chunk_pages/client_queued counters.
+        // CUO_CHUNK_RING_PREFETCH=1|0 overrides it in developer builds. Default off.
+        [JsonPropertyName("chunk_ring_prefetch")] public bool ChunkRingPrefetch { get; set; }
+
+        // gpu-popin-2: the WorldWriter operations that place a mobile or item, change a body, graphic or hue, or equip,
+        // request the new look's assets on packet arrival (LookPrefetch: the animation direction the draw will use, then
+        // the action's other directions on Gpu; mount and equipment; an item's art), at most 16 objects an Update, objects
+        // beyond the view range skipped. CUO_LOOK_PREFETCH_CHECK=1 measures packet-to-complete-draw latency per kind in both
+        // states. CUO_ASSET_PREFETCH_ON_PACKET=1|0 overrides it in developer builds. Default off.
+        [JsonPropertyName("asset_prefetch_on_packet")] public bool AssetPrefetchOnPacket { get; set; }
+
+        // mount-fix (owner 2026-11-23: the horse left by a dismount fades in from invisible, a flash every cycle): on, a mobile
+        // the server creates starts at alpha 0 and fades in (the upstream behaviour); off, it is drawn at its target alpha
+        // from its first frame (full, or 0 above the max Z). Roof, max-Z, translucency and chunk-stream fades are unchanged;
+        // items follow item_fade_in. CUO_MOBILE_FADE_CHECK=1 counts mobiles first drawn below their target and the time until
+        // they reach it; CUO_MOBILE_FADE_IN=1|0 overrides the setting in developer builds. Default off (owner 2026-11-23: the
+        // dismount flash); on is kept as an option, its fade timed by fade_time_based.
+        [JsonPropertyName("mobile_fade_in")] public bool MobileFadeIn { get; set; }
+
+        // mount-fix (owner 2026-11-23, low priority): mobile_fade_in for items. On: an item the server places in the world starts
+        // at alpha 0 and fades in (the upstream behaviour); off, it is drawn at its target alpha from its first frame. Roof, max-Z
+        // and chunk-stream fades are unchanged. CUO_ITEM_FADE_IN=1|0 overrides the setting in developer builds. Default off in
+        // every tier (owner 2026-11-24: on is kept as an option to try; it costs walking frames up to 0.16 ms at p95).
+        [JsonPropertyName("item_fade_in")] public bool ItemFadeIn { get; set; }
+
+        // mount-fix: object fades (roof, max Z, new objects) catch up the 20 ms steps a long frame missed in every pacing
+        // mode, so a fade takes the same ~220 ms at any frame rate; before, only display-paced drawing caught up and an
+        // unpaced 12 fps frame took one step (~917 ms). CUO_FADE_TIME_BASED=1|0 overrides it in developer builds. Default on
+        // (owner 2026-11-23): mobile_fade_in stays an option, so its timing has to be right.
+        [JsonPropertyName("fade_time_based")] public bool FadeTimeBased { get; set; } = true;
+
+        // mount-fix (owner 2026-11-23: a mobile entering the scene fidgets at once, a crowd in sync): on, a new mobile's
+        // record starts with its idle due (IdleDue 0), so its first client-side idle plays on its first update (the upstream
+        // behaviour); off, its first idle is drawn at the steady-state residual of the idle delay (0-60 s, mean 23.3 s, Mobile.FirstIdleDue). Later idles are
+        // unchanged. CUO_IDLE_ON_SPAWN=1|0 overrides it in developer builds. Default off (owner 2026-11-23, after quiet timing showed no cost).
+        [JsonPropertyName("idle_on_spawn")] public bool IdleOnSpawn { get; set; }
+
+        // light-edges (owner 2026-11-21: trees, roofs and other tall art beside the view popped in whole): the sprite margin.
+        // The walk reaches the objects whose art reaches the view from beside it (the chunks' recorded overhang,
+        // Chunk.StaticOver*). Its light part is chunk_lights since round 6c. CUO_VIEW_MARGIN_CHECK=1 logs sprites reaching the
+        // view that the walk did not draw; CUO_VIEW_MARGIN=1|0 overrides the setting in developer builds. Default off.
+        [JsonPropertyName("view_margin")] public bool ViewMargin { get; set; }
+
+        // vm-legacy: with view_margin on, the Legacy walk leaves out the chunk-mesh sprites (land, statics, multi pieces) of
+        // the margin whose quad misses the view: they would be submitted and drawn off screen (the margin's tiles are walked
+        // for the few tall sprites that reach the view). CUO_VIEW_MARGIN_CHECK=1 also tests every sprite it leaves out against
+        // the object's own art box; CUO_VIEW_MARGIN_CULL=1|0 overrides the setting in developer builds. Default off.
+        [JsonPropertyName("view_margin_cull")] public bool ViewMarginCull { get; set; }
+
+        // vm-walk: with view_margin on, the walk visits a margin tile only when an object on it can reach the
+        // view (tall or wide statics and multi pieces, stretched land rising past the walk's slack, any dynamic: Chunk.ReachCells
+        // and the dynamic index), and processes only the margin objects whose box meets the view (mobiles, corpses and effects
+        // always). CUO_VIEW_MARGIN_WALK_CHECK=1 compares it with the full margin walk; CUO_VIEW_MARGIN_WALK=1|0 overrides the
+        // setting in developer builds. Default off.
+        [JsonPropertyName("view_margin_walk")] public bool ViewMarginWalk { get; set; }
+
+        // vm-body (with view_margin): each mobile is tested against the view grown by its own body's reach (its frames,
+        // shadow, mount and equipment from the pack's animation index, capped at 320 beside, 300 above and 200 below) instead
+        // of the fixed 160/260 px, so humans keep a small margin, large bodies are drawn from further out, and frames reaching
+        // below their anchor get a top band. CUO_VIEW_MARGIN_BODY_CHECK=1 flags a mobile it leaves out that the fixed margin or
+        // its current frame would have drawn; CUO_VIEW_MARGIN_BODY=1|0 overrides the setting in developer builds. Default off.
+        [JsonPropertyName("view_margin_body")] public bool ViewMarginBody { get; set; }
+
+        // light-edges: a surface glow's halo (a lit window's beam: light_alpha_fade's class, lightclass.bin, else the
+        // emitter's tiledata Wall/Window flags) is not drawn where another static, multi piece or ground item in front of its
+        // source covers the source's light point, nor past wall pieces facing away from a lit wall source, so lit windows on a
+        // far wall no longer glow through the near wall. Its own emitter, objects on its own tile, translucent tiles, floors
+        // and mobiles do not hide it. Radial lights (lamps, candles, torches, fire fields, mobiles' lights) are never masked:
+        // the light map multiplies the frame, so they light the objects in front of them (round 7, Luna 1005 513 -30; folded
+        // in 2026-11-22). Per masked light, the occluders' drawn sprites go into the light target's stencil
+        // (GameSceneLightOcclusion, LightOcclusion.Masks). Both renderers. CUO_LIGHT_OCCLUSION_CHECK=1 compares the occluders
+        // found with a scan of every tile of the drawn chunks and logs any radial light drawn masked; CUO_LIGHT_OCCLUSION=1|0
+        // overrides the setting in developer builds. A Medium tier feature (owner 2026-11-24; with its cache and bake it costs
+        // ~0.31 ms at its worst scene, inside Medium's budget): on for a new install through the Medium preset.
+        [JsonPropertyName("light_occlusion")] public bool LightOcclusion { get; set; }
+
+        // light_occlusion_cache (with light_occlusion): each surface glow keeps the objects its occluder search found able to
+        // hide it (in front, not above, an occluder by tiledata), relative to its source, and later frames test only those
+        // with the full occluder test, until a chunk the search reached changes (Chunk.OccluderVersion), the light's source or
+        // target changes, or the drawn chunks change (LightOcclusionCache). Same occluders as the full search.
+        // CUO_LIGHT_OCCLUSION_CACHE_CHECK=1 runs the full search next to every cached one and logs each difference;
+        // CUO_LIGHT_OCCLUSION_CACHE=1|0 overrides the setting in developer builds. Default on: it only acts with light_occlusion
+        // and only saves time (batch-1123, owner 2026-11-23).
+        [JsonPropertyName("light_occlusion_cache")] public bool LightOcclusionCache { get; set; } = true;
+
+        // light_occlusion_bake (with light_occlusion, light_occlusion_cache and light_batch): a masked surface glow is drawn once
+        // with its occluders cut out into a slot of a 1024 x 1024 atlas (8 MB with its stencil) at the light target's scale and
+        // sub-pixel phase, and later frames draw the slot as one plain quad, all baked glows in one batch; re-baked when its
+        // light, scale, phase or occluders change. Not with light_alpha_fade's dithered masks or occluders the circle of
+        // transparency reaches (LightOcclusionBake). CUO_LIGHT_OCC_BAKE_CHECK=1 compares the light target with a pass without
+        // bakes once a second; CUO_LIGHT_OCCLUSION_BAKE=1|0 overrides the setting in developer builds. Default on: it only acts with light_occlusion
+        // and saves 0.01-0.25 ms against the cache alone (batch-1123, owner 2026-11-23).
+        [JsonPropertyName("light_occlusion_bake")] public bool LightOcclusionBake { get; set; } = true;
+
+        // light_occlusion_bake_world_phase (with light_occlusion_bake): a baked glow's key holds the sub-pixel phase of the light's
+        // world pixel at the current scale instead of the frame matrix's float phase, whose rounding changes with every camera
+        // move at a fractional zoom and re-baked every glow each frame while walking (LightBakeWorldPhase). The camera keeps the
+        // world on whole pixels, so the bake is still drawn at the light's own phase. CUO_LIGHT_OCC_BAKE_CHECK counts the
+        // re-bakes the frame phase would have made; CUO_LIGHT_OCC_BAKE_WORLD_PHASE=1|0 overrides the setting in developer
+        // builds. Default on with light_occlusion_bake (owner 2026-11-23).
+        [JsonPropertyName("light_occlusion_bake_world_phase")] public bool LightOcclusionBakeWorldPhase { get; set; } = true;
+
+        // light-edges round 6b: a surface glow (a lit window's beam: the light shape's class in the pack's lightclass.bin,
+        // else the emitter's tiledata Wall/Window flags) is drawn at its emitter's drawn alpha (circle of transparency, roof
+        // fade), so hidden walls leave no floating glows; radial glows (lamps, torches) keep full light. With light_occlusion
+        // on, occluder masks are dithered to their drawn alpha instead of cut at 128 (LightAlphaFade). Both renderers.
+        // CUO_LIGHT_ALPHA_FADE_CHECK=1 compares with the unfaded path; CUO_LIGHT_ALPHA_FADE=1|0 overrides the setting in
+        // developer builds. Default off.
+        [JsonPropertyName("light_alpha_fade")] public bool LightAlphaFade { get; set; }
+
+        // light-edges round 6c (owner 2026-11-22: zoomed out with every light in range drawn, the light pass lagged): a
+        // light farther from the player than light_range_tiles (0 = auto: just past the zoom-1 view plus
+        // the largest halo) is dropped, fading over its last 2 tiles, and at most light_budget lights are kept (the ranked
+        // list's best), the lowest-ranked 16 fading by rank (LightRange). Both renderers. CUO_LIGHT_RANGE_CHECK=1 checks the
+        // kept, dropped and faded lights against the rule; CUO_LIGHT_RANGE=1|0 overrides the setting in developer builds.
         // Default off.
-        [JsonPropertyName("present_on_change")] public bool PresentOnChange { get; set; }
+        [JsonPropertyName("light_range")] public bool LightRange { get; set; }
 
-        // present_on_change: the redraw period (ms) when nothing tracked changed. 0 (default) = the display interval: idle frames
-        // at display rate as with the grid, so no visual change; a packet then waits for the next interval from the last draw.
-        // A longer period (opt-in, e.g. 50 ms, the shortest discrete animation cadence, ITEM_EFFECT_ANIMATION_DELAY) leaves
-        // room to present an idle-time packet at once, at the cost of idle animations at that rate. Never shorter than the
-        // display interval.
-        [JsonPropertyName("event_loop_idle_redraw_ms")] public int EventLoopIdleRedrawMs { get; set; }
+        [JsonPropertyName("light_range_tiles")] public int LightRangeTiles { get; set; }
 
-        // evloop-4: with present_on_change, an idle frame is drawn when the next visual change is due (an animation frame, an
-        // idle animation, a text expiry, collected during Update; sources that change every frame present at display rate
-        // while active) instead of every event_loop_idle_redraw_ms, which is then unused. With nothing animating no idle frame
-        // is drawn; packets and input still present at once (rate-limited from the last present). Only meaningful with
-        // present_on_change. CUO_ANIM_DUE_CHECK=1 keeps drawing at display rate and compares every frame the signal would have
-        // skipped with the last frame it would have presented. Default off.
-        [JsonPropertyName("present_on_change_anim_due")] public bool PresentOnChangeAnimDue { get; set; }
+        [JsonPropertyName("light_budget")] public int LightBudget { get; set; } = ClassicUO.Game.Scenes.LightRange.DefaultBudget;
+
+        // light-edges round 6c: with light_occlusion on, the light pass collects every light's occluders first, draws the
+        // lights with none in one batch without the stencil, then the occluded ones with their masks as before (additive
+        // blending: the same light target). Both renderers. CUO_LIGHT_BATCH_CHECK=1 renders the per-light path beside it once
+        // a second and compares the light targets pixel by pixel; CUO_LIGHT_BATCH=1|0 overrides the setting in developer
+        // builds. Medium tier, with light_occlusion.
+        [JsonPropertyName("light_batch")] public bool LightBatch { get; set; }
+
+        // worldmap-audit P-1: with the world map open, the event loop polls at event_loop_max_wait_ms only while a map image
+        // loads (task running or image not yet uploaded); otherwise the gump's work is deadlines (the 250 ms party/guild
+        // query, the 1 s stale-entity prune) and packets and input wake it as before. Off: an open map keeps the loop at the
+        // event_loop_max_wait_ms cadence (perf-opportunities "World map gump open keeps the 16 ms loop cadence").
+        // CUO_WORLDMAP_IDLE_CHECK reports map state that changed after an idle wait it was not planned for, and late map work;
+        // CUO_WORLDMAP_IDLE_LOOP=1|0 overrides the setting in developer builds. Default off.
+        [JsonPropertyName("worldmap_idle_loop")] public bool WorldMapIdleLoop { get; set; }
+
+        // loop-linux: the event loop on Linux, waiting in epoll (LinuxEpollLoopWaiter: socket, wake eventfd, timerfd deadline,
+        // X11/Wayland display fd, SDL event watch) instead of the legacy loop's Sleep(1) and spin. Read once at startup; the
+        // log names the waiter ("main loop: Event (epoll-x11)"). Off: Linux runs the legacy loop. No effect on other OSes.
+        [JsonPropertyName("event_loop_linux")] public bool EventLoopLinux { get; set; }
+
+        // loop-macos: the event loop on macOS (MacLoopWaiter: SDL's Cocoa wait, ended by a kqueue over the socket and the
+        // cross-thread wake through a main run-loop source). Off: macOS runs the legacy loop, as before. CUO_EVENT_LOOP_MACOS=1|0
+        // overrides it in developer builds. Windows ignores it.
+        [JsonPropertyName("event_loop_macos")] public bool EventLoopMacOS { get; set; }
 
         // perf-4: the static art of a container's contents and of the paperdoll's equipment slots decodes on the art workers
         // before the gump builds its item controls (ContentsArt: a request when an item goes into an open container, a
@@ -213,17 +368,29 @@ namespace ClassicUO.Configuration
         // Read at every use (CUO_ART_CONTAINER_PREFETCH=1|0 overrides it in developer builds). Default off.
         [JsonPropertyName("art_container_prefetch")] public bool ArtContainerPrefetch { get; set; }
 
-        // qw-renderlist: no world pick tests in a frame whose mouse is not over the world (over a gump, outside the viewport):
-        // GameScene.DrawUI clears that frame's selection anyway (PickSkip). Drops the world draw's highlight of the object
-        // under a gump. CUO_PICK_SKIP_OFF_WORLD=1|0 overrides it in developer builds, CUO_PICK_SKIP_CHECK=1 checks it.
-        // Default off.
-        [JsonPropertyName("pick_skip_off_world")] public bool PickSkipOffWorld { get; set; }
+        // buffer-pools: gump worker decodes are counted in their own 32 MiB decode budget (DecodeBudget.Gumps) and wait for
+        // room there, so a burst of large gumps cannot hold an unbounded amount of pooled pixels, and UI decodes never wait
+        // behind world decodes. Off: gump decodes are not counted, as before. Read at startup (CUO_GUMP_DECODE_BUDGET=1|0
+        // overrides it in developer builds); CUO_GUMP_BUDGET_CHECK=1 compares held and admitted bytes. Default off.
+        [JsonPropertyName("gump_decode_budget")] public bool GumpDecodeBudget { get; set; }
 
-        // perf-16: the world list fill walks only the tiles of its square range that can reach the screen (a diamond in tile
-        // space, FillDiamond) instead of every tile of the square. Same objects drawn, hidden and picked; drops the pre-cull
-        // work on objects far above or below the view. CUO_FILL_DIAMOND=1|0 overrides it in developer builds,
-        // CUO_FILL_DIAMOND_CHECK=1|N checks it. Default off.
-        [JsonPropertyName("world_fill_diamond")] public bool WorldFillDiamond { get; set; }
+        // gump-system G3: server gumps (0xB0/0xDD) parse their layout in one pass over the string into token ranges (GumpLayout)
+        // and build the controls by entry kind, instead of two tokenizer passes that make a string per token and a list per
+        // entry. Read at every open; CUO_GUMP_LAYOUT_V2=1|0 overrides it in developer builds, CUO_GUMP_LAYOUT_CHECK=1 compares
+        // each parse and built tree with the old path. Default off.
+        [JsonPropertyName("gump_layout_v2")] public bool GumpLayoutV2 { get; set; }
+
+        // gump-system G4 (needs gump_layout_v2): the parsed layouts of the last 32 server gumps by (gump id, layout), so a resend
+        // of the same layout skips the parse. Read at every open; CUO_GUMP_LAYOUT_CACHE=1|0 overrides it in developer builds;
+        // CUO_GUMP_LAYOUT_CHECK=1 checks every hit against the old tokenizer. Default off.
+        [JsonPropertyName("gump_layout_cache")] public bool GumpLayoutCache { get; set; }
+
+        // gump-system Q1 (b) (needs gump_layout_v2): a server gump resent with the open gump's layout keeps its controls and
+        // only the text lines that changed are patched in; typed text, checkbox/radio states, html scroll and the page survive
+        // the refresh (a text entry whose own line changed takes the server's value). Off: the gump is rebuilt, as before.
+        // Read at every open; CUO_GUMP_RESEND_PATCH=1|0 overrides it in developer builds, CUO_GUMP_RESEND_CHECK=1 compares
+        // each patched gump with an old-path rebuild. Default off.
+        [JsonPropertyName("gump_resend_patch")] public bool GumpResendPatch { get; set; }
 
         // pa-itemprep: the world fill's item branch reads the graphic and the flags from the item's packed ItemDrawRow (one
         // record lookup) instead of the Graphic and Flags getters (ItemPrep). CUO_ITEM_PREP_ROWS=1|0 overrides it in developer
@@ -235,28 +402,6 @@ namespace ClassicUO.Configuration
         // CUO_ITEM_PICK_CHECK=1 checks it. Default off.
         [JsonPropertyName("item_pick_early_reject")] public bool ItemPickEarlyReject { get; set; }
 
-        // perf-17: an item's boat offset read (ItemOffsets) tests a flag on the item, set by the boat operations' write,
-        // instead of the world's offset count, so while a boat moves only the items with an offset look up their record.
-        // CUO_ITEM_OFFSET_FLAG=1|0 overrides it in developer builds, CUO_ITEM_OFFSET_FLAG_CHECK=1 checks it. Default off.
-        [JsonPropertyName("item_offset_flag")] public bool ItemOffsetFlag { get; set; }
-
-        // perf-17, perf-19: the pick test of a static, a multi component and an art item rejects a mouse outside the box the
-        // largest static art can reach from the object's anchor before it reads the graphic and the art entry (PickBox).
-        // Replaces perf-17's static_pick_early_reject (statics only, never on by default). CUO_PICK_EARLY_REJECT=1|0
-        // overrides it in developer builds, CUO_PICK_EARLY_REJECT_CHECK=1 checks it. Default off.
-        [JsonPropertyName("pick_early_reject")] public bool PickEarlyReject { get; set; }
-
-
-        // W5: the per-frame overhead text pass skips the text layout of mobiles and corpses whose texts have all expired
-        // (expired texts stay in the entity's container; the layout would place nothing). Off = laid out every frame.
-        [JsonPropertyName("text_skip_expired")] public bool TextSkipExpired { get; set; } = true;
-
-        // item-pool: the items World drops (out of range, deleted, swept) wait 2 s in a bounded pool (8,192 items, ~2.3 MB)
-        // and are reset and reused for the items that enter range next (ItemPool), instead of a new Item each. Read once at
-        // startup (CUO_ITEM_POOL=1|0 overrides it in developer builds; CUO_ITEM_POOL_CHECK=1 compares every reused item with a
-        // new one). Default on since 2026-11-11 (owner; gates with the checker: 0 mismatches over ~15k reuses, ls_walk
-        // B/frame -24..34 %); off = a new Item for every item entering range.
-        [JsonPropertyName("item_pool")] public bool ItemPool { get; set; } = true;
 
         // anim-count: while the Gpu world renderer draws, the animation advance reads a mobile's frame count from the pack's
         // animation tables (AnimFrameCount) instead of the Legacy frame cache, which decodes and uploads the direction into the
@@ -272,23 +417,19 @@ namespace ClassicUO.Configuration
         // Default off: the atlas only grows.
         [JsonPropertyName("anim_atlas_lru")] public bool AnimAtlasLru { get; set; }
 
-        // perf-audit #2: the world text list keeps its tail (where the draw pass starts) while its links change, validated by a
-        // link-version counter, instead of walking every DRight link in each of the three passes per frame. Read at every use
-        // (CUO_TEXT_TAIL=1|0 overrides it and CUO_TEXT_ORDER_CHECK=1 compares the kept tail and the link order with the full
-        // walk, in developer builds). Default off; off = the walk in every pass.
-        [JsonPropertyName("text_tail_cache")] public bool TextTailCache { get; set; }
+        // atlas-lru: the Art, Gump, Texmap, Light and font glyph atlases free their least recently used pages above a
+        // budget per atlas, with anim_atlas_lru's policy (AtlasLruSetup); evicted sprites load again on use, and the glyph
+        // caches drop the entries of a freed page (bounds the coloured-glyph cache). Read once at startup (CUO_ATLAS_LRU=1|0
+        // and the CUO_ATLAS_LRU_* sizes override it in developer builds; CUO_ATLAS_LRU_CHECK=1 checks reloads and draws).
+        // Default off: the atlases only grow.
+        [JsonPropertyName("atlas_lru")] public bool AtlasLru { get; set; }
 
-        // pa-meshhue: a Legacy chunk-mesh sprite recomputes its vertex hue only when an input changes (the object's hue, the
-        // out-of-range tint setting with the range centre and view range, the dead player's gray, a mesh rebuild) instead of
-        // every frame it is visible (GameScene.ApplyMeshHue, MeshHueEpoch). Read once per frame (CUO_MESH_HUE=1|0 overrides
-        // it in developer builds; CUO_MESH_HUE_CHECK=1 compares every kept hue with the per-frame one). Default off.
-        [JsonPropertyName("mesh_hue_on_change")] public bool MeshHueOnChange { get; set; }
-
-        // pa-meshhue: Legacy chunk-mesh layers keep the frame's sprite visibility as bits (MeshLayer.ResetVisibility clears a
-        // word per 64 sprites instead of a byte each; BuildVisibleIndices compares words and walks set bits). Read once per
-        // frame (CUO_MESH_VIS=1|0 overrides it in developer builds; CUO_MESH_VIS_CHECK=1 compares every layer's indices and
-        // runs with the bool path's). Default off.
-        [JsonPropertyName("mesh_vis_bits")] public bool MeshVisBits { get; set; }
+        // shared-tables: cliloc tables are read in place from read-only memory every instance shares (SharedTableCache):
+        // a raw record straight from the pack file, a compressed one from a per-user cache file it is decompressed into
+        // once (keyed by the pack's manifest hash), instead of a heap copy per process. Read once at startup
+        // (CUO_SHARED_CLILOC=1|0 overrides it in developer builds; CUO_SHARED_CLILOC_CHECK=1 compares every lookup with the
+        // heap path's). Default off.
+        [JsonPropertyName("shared_cliloc")] public bool SharedCliloc { get; set; }
 
         // opl-spread: property-list requests (0xD6) leave at this many serials per second from a queue ordered hovered/gump
         // first, then by distance from the player (OplRequestQueue), and requests for removed objects are dropped. 0 = off:
@@ -307,10 +448,52 @@ namespace ClassicUO.Configuration
         // builds. Default off.
         [JsonPropertyName("depth_model")] public bool DepthModel { get; set; }
 
+        // A mobile under a water surface (a wet static above its z on its tile) is drawn submerged: with depth_model, wet flats
+        // drop 0.1 tile sums instead of FlatDrop's 1.5 (the waterline at the true height); without it, the mobile's strips all
+        // take + 1 (no floating feet under the V-cut). Game/Scenes/WetSurfaceDepth. CUO_WET_SURFACE_DEPTH=1|0 overrides it and
+        // CUO_WET_DEPTH_CHECK=1 logs the mobiles under a wet surface, in developer builds. Default off.
+        [JsonPropertyName("wet_surface_depth")] public bool WetSurfaceDepth { get; set; }
+
+        // Depth key mode (depth_model off): a mobile's strips below its anchor row (feet, robe hem, hooves) are capped just behind
+        // a wall ahead of it (one or two diagonals, its height holding the mobile's z, its in-front half over the strip), so they
+        // no longer show on the wall's face. Game/Scenes/MobileWallOrder. CUO_MOBILE_WALL_ORDER=1|0 overrides it and
+        // CUO_MOBILE_WALL_ORDER_CHECK=1 logs every strip it moves, in developer builds. Default off.
+        [JsonPropertyName("mobile_wall_order")] public bool MobileWallOrder { get; set; }
+
+        // Depth key mode: the rows of a mobile's strip below its anchor that stay on its own tile's diamond take + 0.75 instead
+        // of + 2, so they draw under a mobile one diagonal ahead (a horse's hooves no longer show through a player standing
+        // south of it) and still over the land and statics there. Game/Scenes/MobileStripOrder. CUO_MOBILE_STRIP_ORDER=1|0
+        // overrides it and CUO_MOBILE_STRIP_CHECK=1 compares every split with the old add, in developer builds. Default off.
+        [JsonPropertyName("mobile_strip_order")] public bool MobileStripOrder { get; set; }
+
+        // step_drain: a non-local mobile's step lasts its learned server pace (never longer than the table time; faster
+        // only when the pace is clearly faster), with a bounded drain of a real backlog, instead of the table time and the
+        // "mounted when steps are queued" guess (Game/Ecs/StepDrain). CUO_STEP_DRAIN=1|0 overrides it and
+        // CUO_STEP_DRAIN_CHECK=1 compares the old timing with the new, in developer builds. Default off.
+        [JsonPropertyName("step_drain")] public bool StepDrain { get; set; }
+
+        // span_reader (net-rework step 2): packets are read with ModernUO's SpanReader and built with its SpanWriter instead of
+        // StackDataReader / StackDataWriter (Network/NetReader, NetWriter, SpanBuffers). A packet a handler reads past its end
+        // then ends the connection, logged with its bytes. Read once at startup (CUO_SPAN_READER=1|0 overrides it and
+        // CUO_SPAN_READER_CHECK=1 runs both readers and writers and logs differences, in developer builds). Default on
+        // (2026-11-21: per-packet and pipe tests pass unchanged in both states; the old path stays for a while).
+        [JsonPropertyName("span_reader")] public bool SpanReader { get; set; } = true;
+
+        // net_ring (net-rework step 3): received bytes are decoded into a double-mapped ring per connection and framed and read
+        // in place; sends go through a bounded ring that ends the connection when the socket takes nothing for 5 s
+        // (Network/NetRing, NetRings). Read once at startup (CUO_NET_RING=1|0 overrides it and CUO_NET_RING_CHECK=1 frames
+        // every slice with the CircularBuffer path too and logs differences, in developer builds). A platform that cannot map
+        // the ring keeps the CircularBuffer path (one log line). Default off.
+        [JsonPropertyName("net_ring")] public bool NetRing { get; set; }
+
+        // text_string_cache: server Cp1252 strings are decoded through a bounded cache keyed by their bytes (1024 sets x 2
+        // ways, strings up to 64 bytes), so repeated names and lines allocate nothing (Game/TextStringCache). CUO_TEXT_STRING_CACHE=1|0
+        // overrides it and CUO_TEXT_CACHE_CHECK=1 compares every cached string with a fresh decode, in developer builds.
+        // Default on (2026-11-20: 85.6 % hit rate, ~166 KiB per tour not allocated, ~45 KiB held per client, at most ~0.3 MB).
+        [JsonPropertyName("text_string_cache")] public bool TextStringCache { get; set; } = true;
+
         [JsonPropertyName("encryption")] public byte Encryption { get; set; }
 
-        [JsonPropertyName("plugins")] public string[] Plugins { get; set; } = { @"./Assistant/Razor.dll" };
-        
         [JsonPropertyName("files_override")] public string OverrideFile { get; set; }
 
         public static string GetSettingsFilepath()

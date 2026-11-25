@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 using System;
-using ClassicUO.Configuration;
-using ClassicUO.Utility.Logging;
 using Microsoft.Xna.Framework;
 
 namespace ClassicUO.Game.Scenes
 {
     /// <summary>
-    /// world_fill_diamond: the world list fill walks only the tiles of its square tile range (GameScene.GetViewPort) that can
+    /// The world list fill walks only the tiles of its square tile range (GameScene.GetViewPort) that can
     /// reach the screen. A tile's screen anchor depends on D = x - y (horizontal) and S = x + y (vertical, minus 4 px per Z),
     /// so the screen is a band in D crossed with a band in S: a diamond in tile space. The square range's corners and
     /// its rows far above and below a wide view are outside it.
@@ -24,12 +22,9 @@ namespace ClassicUO.Game.Scenes
     /// would draw nothing. A chunk with no tile in the hidden bands gets no chunk-level work (mesh build, visibility reset, the
     /// visible chunk list, the Gpu prepare and item cache): nothing of it can be drawn or hidden.
     /// </para>
-    /// What the switch drops: the work the old walk did on a skipped tile's objects before culling them by y, which no frame
+    /// What this drops: the work the old walk did on a skipped tile's objects before culling them by y, which no frame
     /// shows: the fade steps of unmeshed objects more than 512 px above or below the view, opening name-plate handles for
-    /// them, and the present-on-change "animated art in the walk" flag for them. CUO_FILL_DIAMOND=1|0 overrides the setting
-    /// in developer builds; CUO_FILL_DIAMOND_CHECK=1|N walks the whole square on every Nth frame (default 10) and logs what
-    /// the skipped tiles produced (drawn objects, hidden and edge overrides, the selection: mismatches; alpha and handle changes:
-    /// counted as dropped side effects).
+    /// them, and the present-on-change "animated art in the walk" flag for them. Always on (baked in after quiet-1115).
     /// </summary>
     internal static class FillDiamond
     {
@@ -38,41 +33,15 @@ namespace ClassicUO.Game.Scenes
         // -4 * Z for Z in sbyte: an object's anchor y is the tile's plus -508..+512
         private const int Z_UP = 127 * 4, Z_DOWN = 128 * 4;
 
-#if CUO_DEVTOOLS
-        // CLEANUP(release): the gate's override of the setting (CUO_FILL_DIAMOND=1|0)
-        private static readonly bool? _env = Environment.GetEnvironmentVariable("CUO_FILL_DIAMOND") switch
-        {
-            "1" => true,
-            "0" => false,
-            _ => null
-        };
-
-        // CLEANUP(release): CUO_FILL_DIAMOND_CHECK=1|N
-        private static readonly int _checkEvery = ParseCheck(Environment.GetEnvironmentVariable("CUO_FILL_DIAMOND_CHECK"));
-#else
-        private static readonly bool? _env = null;
-        private const int _checkEvery = 0;
-#endif
-
-        /// <summary>Tests: the switch (null: the setting).</summary>
-        internal static bool? OverrideForTests;
-
-        public static bool Enabled => OverrideForTests ?? _env ?? Settings.GlobalSettings.WorldFillDiamond;
-
-        internal static int ParseCheck(string v)
-        {
-            if (string.IsNullOrEmpty(v) || v == "0")
-            {
-                return 0;
-            }
-
-            return int.TryParse(v, out int n) && n > 1 ? n : v == "1" ? 10 : 0;
-        }
-
         /// <summary>The tile bands, inclusive: D = x - y, S = x + y.</summary>
         public struct Bounds : IEquatable<Bounds>
         {
             public int DLo, DHi, SLo, SHi;
+            /// <summary>The S band's edges in pixels before the Z term (SLo = floor((SLoRaw + 4 * zLo) / 22) - 1,
+            /// SHi = floor((SHiRaw + 4 * zHi) / 22) + 1), for the per-chunk bands of <see cref="ForZ"/>.</summary>
+            public double SLoRaw, SHiRaw;
+
+            public bool RawEquals(in Bounds o) => SLoRaw == o.SLoRaw && SHiRaw == o.SHiRaw;
 
             public bool Contains(int x, int y)
             {
@@ -101,8 +70,8 @@ namespace ClassicUO.Game.Scenes
         {
             // walk: minPixel.X <= D * 22 - offX - 22 <= maxPixel.X
             double dLo = minPixel.X + offX + 22, dHi = maxPixel.X + offX + 22;
-            // walk: minPixel.Y <= S * 22 - offY - 22 - 4Z <= maxPixel.Y for some Z
-            double sLo = minPixel.Y + offY + 22 - Z_DOWN, sHi = maxPixel.Y + offY + 22 + Z_UP;
+            // walk: minPixel.Y <= S * 22 - offY - 22 - 4Z <= maxPixel.Y for some Z (the Z term added below)
+            double sLo = minPixel.Y + offY + 22, sHi = maxPixel.Y + offY + 22;
 
             if (gpu)
             {
@@ -111,17 +80,34 @@ namespace ClassicUO.Game.Scenes
                 dHi = Math.Max(dHi, gpuView.Right + GPU_WIDE_ART + offX + 22);
                 // GpuLandVisible / GpuStaticVisible with base = S * 22 - offY - 22: some sprite bottom (at most base + 556)
                 // below the view's top, some sprite top (land: base - 636, statics: base - 464 - art height) above its bottom
-                sLo = Math.Min(sLo, gpuView.Top - (Z_DOWN + 44) + offY + 22);
-                sHi = Math.Max(sHi, gpuView.Bottom + Math.Max(Z_UP + 128 + 1, Z_UP - 44 + Math.Max(0, maxStaticArtH)) + offY + 22);
+                // (the Z term is the same for both, added below)
+                sLo = Math.Min(sLo, gpuView.Top - 44 + offY + 22);
+                sHi = Math.Max(sHi, gpuView.Bottom + Math.Max(128 + 1, -44 + Math.Max(0, maxStaticArtH)) + offY + 22);
             }
 
             return new Bounds
             {
                 DLo = FloorDiv22(dLo) - 1,
                 DHi = FloorDiv22(dHi) + 1,
-                SLo = FloorDiv22(sLo) - 1,
-                SHi = FloorDiv22(sHi) + 1
+                SLo = FloorDiv22(sLo - Z_DOWN) - 1,
+                SHi = FloorDiv22(sHi + Z_UP) + 1,
+                SLoRaw = sLo,
+                SHiRaw = sHi
             };
+        }
+
+        /// <summary>
+        /// <paramref name="b"/> with its S band for anchors at Z <paramref name="zLo"/>..<paramref name="zHi"/>
+        /// only (a chunk's recorded range, Chunk.WalkZLo/Hi) instead of every sbyte Z. The D band and the art and land-stretch
+        /// terms are unchanged; zLo -128 and zHi 127 give <paramref name="b"/> itself.
+        /// </summary>
+        public static Bounds ForZ(in Bounds b, int zLo, int zHi)
+        {
+            Bounds r = b;
+            r.SLo = FloorDiv22(b.SLoRaw + (zLo << 2)) - 1;
+            r.SHi = FloorDiv22(b.SHiRaw + (zHi << 2)) + 1;
+
+            return r;
         }
 
         /// <summary>The chunk's tiles inside the bands, bit (x &lt;&lt; 3 | y) as in the fill's tile loop.</summary>
@@ -190,18 +176,25 @@ namespace ClassicUO.Game.Scenes
 
         /// <summary>
         /// The fill's tile masks for a chunk: the tiles it walks (returned) and the tiles its Gpu hidden pass visits
-        /// (<paramref name="hidden"/>, a superset; Legacy: the same). Switch off: every tile. A chunk whose hidden mask is
+        /// (<paramref name="hidden"/>, a superset; Legacy: the same). A chunk whose hidden mask is
         /// empty gets no chunk-level work at all (perf-18).
         /// </summary>
-        public static ulong ChunkMasks(bool enabled, bool gpu, int chunkX, int chunkY, in Bands b, out ulong hidden)
+        /// <summary><see cref="ChunkMasks(bool, int, int, in Bands, out ulong)"/> for a chunk whose objects are
+        /// anchored at Z <paramref name="zLo"/>..<paramref name="zHi"/> (empty range: every Z).</summary>
+        public static ulong ChunkMasks(bool gpu, int chunkX, int chunkY, in Bands b, int zLo, int zHi, out ulong hidden)
         {
-            if (!enabled)
+            if (zLo > zHi)
             {
-                hidden = ulong.MaxValue;
-
-                return ulong.MaxValue;
+                return ChunkMasks(gpu, chunkX, chunkY, in b, out hidden);
             }
 
+            Bands t = new Bands { Walk = ForZ(in b.Walk, zLo, zHi), Hidden = gpu ? ForZ(in b.Hidden, zLo, zHi) : default };
+
+            return ChunkMasks(gpu, chunkX, chunkY, in t, out hidden);
+        }
+
+        public static ulong ChunkMasks(bool gpu, int chunkX, int chunkY, in Bands b, out ulong hidden)
+        {
             if (!gpu)
             {
                 hidden = ChunkMask(chunkX, chunkY, in b.Walk);
@@ -240,134 +233,5 @@ namespace ClassicUO.Game.Scenes
 
             return _artH;
         }
-
-#if CUO_DEVTOOLS
-        // ---- CUO_FILL_DIAMOND_CHECK (CLEANUP(release)) ----
-
-        private static int _frame;
-        private static long _checkFrames, _tiles, _outside, _outsideHidden, _chunks, _emptyChunks, _drawn, _hidden, _selection, _side, _at;
-        private static int _logged;
-
-        /// <summary>This fill walks the whole square and judges the diamond (switch on, checker on, every Nth fill).</summary>
-        public static bool BeginCheckFrame()
-        {
-            if (_checkEvery <= 0 && CheckEveryForTests <= 0)
-            {
-                return false;
-            }
-
-            int every = CheckEveryForTests > 0 ? CheckEveryForTests : _checkEvery;
-
-            if (++_frame % every != 0)
-            {
-                return false;
-            }
-
-            _checkFrames++;
-
-            return true;
-        }
-
-        /// <summary>Tests: check every Nth fill (0: CUO_FILL_DIAMOND_CHECK).</summary>
-        internal static int CheckEveryForTests;
-
-        internal static long Mismatches => _drawn + _hidden + _selection;
-        internal static long SideEffects => _side;
-        internal static long OutsideWalk => _outside;
-        internal static long OutsideHidden => _outsideHidden;
-        internal static long EmptyChunks => _emptyChunks;
-
-        /// <summary>A check frame's chunk: its tiles outside the walk's bands and outside the hidden pass's (perf-18).</summary>
-        public static void CountChunk(ulong walk, ulong hidden)
-        {
-            _chunks++;
-            _tiles += 64;
-            _outside += 64 - System.Numerics.BitOperations.PopCount(walk);
-            _outsideHidden += 64 - System.Numerics.BitOperations.PopCount(hidden);
-
-            if (hidden == 0)
-            {
-                _emptyChunks++;
-            }
-        }
-
-        public static void Drawn(object obj, int x, int y, int z, in Bounds b)
-        {
-            _drawn++;
-            Mismatch($"drawn {obj?.GetType().Name} at {x},{y},{z} on a tile outside the diamond ({b})");
-        }
-
-        public static void Hidden(int x, int y, int calls, in Bounds b)
-        {
-            _hidden += calls;
-            Mismatch($"{calls} hidden override(s) from tile {x},{y} outside the diamond ({b})");
-        }
-
-        /// <summary>perf-18: GpuHideCulledBaked overrides from a tile outside the hidden bands (its chunk may be skipped).</summary>
-        public static void EdgeHidden(int x, int y, int calls, in Bounds b)
-        {
-            _hidden += calls;
-            Mismatch($"{calls} edge hidden override(s) from tile {x},{y} outside the hidden bands ({b})");
-        }
-
-        public static void Selected(object obj, int x, int y, int z, in Bounds b)
-        {
-            _selection++;
-            Mismatch($"selection {obj?.GetType().Name} at {x},{y},{z} outside the diamond ({b})");
-        }
-
-        public static void SideEffect(int x, int y)
-        {
-            _side++;
-        }
-
-        private static void Mismatch(string s)
-        {
-            if (_logged < 20)
-            {
-                _logged++;
-                Log.Warn($"[fill-diamond-check] mismatch: {s}");
-            }
-        }
-
-        /// <summary>Once per fill on a check run: the periodic summary.</summary>
-        public static void Report(bool gpu)
-        {
-            long now = Environment.TickCount64;
-
-            if (_at == 0)
-            {
-                _at = now;
-
-                return;
-            }
-
-            if (now - _at < 5000)
-            {
-                return;
-            }
-
-            _at = now;
-            double pct = _tiles > 0 ? 100.0 * _outside / _tiles : 0;
-            double pctHidden = _tiles > 0 ? 100.0 * _outsideHidden / _tiles : 0;
-            double pctChunks = _chunks > 0 ? 100.0 * _emptyChunks / _chunks : 0;
-            Log.Trace(
-                $"[fill-diamond-check] switch {(Enabled ? "on" : "off")}, {(gpu ? "gpu" : "legacy")}: {_checkFrames} check frames, " +
-                $"{_tiles} square tiles walked, {_outside} outside the walk's diamond ({pct:0.0}%), {_outsideHidden} outside " +
-                $"the hidden pass's ({pctHidden:0.0}%), {_emptyChunks} of {_chunks} chunks empty ({pctChunks:0.0}%), mismatches {Mismatches} " +
-                $"(drawn {_drawn}, hidden overrides {_hidden}, selection {_selection}), dropped side effects {_side} tiles");
-        }
-
-        internal static void ResetForTests()
-        {
-            OverrideForTests = null;
-            CheckEveryForTests = 0;
-            _frame = 0;
-            _checkFrames = _tiles = _outside = _outsideHidden = _chunks = _emptyChunks = _drawn = _hidden = _selection = _side = _at = 0;
-            _logged = 0;
-        }
-#else
-        public static bool BeginCheckFrame() => false;
-#endif
     }
 }

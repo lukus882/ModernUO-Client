@@ -57,6 +57,8 @@ namespace ClassicUO.Game
             MapRecycler = new Map.MapObjectRecycler(this);
             ChunkPool = new Map.ChunkPool(this);
             Writer = new WorldWriter(this);
+            AsyncTurn = new AnimAsyncTurn(this);
+            IdleCadence = new IdleCadenceCache();
         }
 
         public WorldEcs Ecs { get; }
@@ -66,6 +68,12 @@ namespace ClassicUO.Game
 
         /// <summary>T1: the mutation funnel (ecs-transition-plan.md); converted packet groups write world state through it.</summary>
         public WorldWriter Writer { get; }
+
+        /// <summary>The turn prefetch: the directions to request for mobiles that moved, turned or changed war mode.</summary>
+        internal AnimAsyncTurn AsyncTurn { get; }
+
+        /// <summary>idle_on_spawn off: the idle due times of mobiles that left (IdleCadenceCache).</summary>
+        internal IdleCadenceCache IdleCadence { get; }
 
         public Point RangeSize;
 
@@ -137,6 +145,10 @@ namespace ClassicUO.Game
         /// kept across <see cref="Clear"/> (relog), released by <see cref="ReleasePools"/>.</summary>
         public Map.ChunkPool ChunkPool { get; }
 
+        /// <summary>Spare chunk mesh layer arrays (MeshLayerPool): a layer grows by trading sets here, and a pooled chunk's
+        /// statics layer goes back to the prefill size. Kept across <see cref="Clear"/>, dropped by <see cref="ReleasePools"/>.</summary>
+        public Renderer.MeshLayerPool MeshPool { get; } = new Renderer.MeshLayerPool();
+
         // the slot array of the last destroyed Map, handed to the next one (a ~3.5 MiB LOH array otherwise per login/facet
         // change). Held only while no Map owns it: RentChunkSlots takes it out, ReturnChunkSlots (Map.Destroy) puts it back.
         private Chunk[] _spareSlots;
@@ -172,27 +184,15 @@ namespace ClassicUO.Game
         /// across <see cref="Clear"/>, released by <see cref="ReleasePools"/>.</summary>
         internal ItemPool ItemPool => _itemPool ??= new ItemPool(this);
 
-        // created at the first use with the switch on: with item_pool off the World allocates nothing for it
+        // created at the first use
         private ItemPool _itemPool;
 
-        /// <summary>Tests: whether this World created its pool.</summary>
-        internal bool ItemPoolCreated => _itemPool != null;
+        /// <summary>The item pool if it was created (stats lines; reading it does not create it).</summary>
+        internal ItemPool ItemPoolIfCreated => _itemPool;
 
-        /// <summary>Tests: the switch for this World (null: the <c>item_pool</c> setting, read once at startup).</summary>
-        internal bool? ItemPoolOverride;
-
-        internal bool ItemPoolOn => ItemPoolOverride ?? ItemPool.SettingOn;
-
-        // every removal of a destroyed item from Items: with item_pool on, the item is offered to the pool
+        // every removal of a destroyed item from Items: the item is offered to the pool
         private void DropItem(uint serial)
         {
-            if (!ItemPoolOn)
-            {
-                Items.Remove(serial);
-
-                return;
-            }
-
             Item item = Items.Get(serial);
 
             if (Items.Remove(serial) && item.IsDestroyed)
@@ -208,12 +208,13 @@ namespace ClassicUO.Game
         /// keeps its chunks or map objects alive.</summary>
         public void ReleasePools()
         {
-            if (_itemPool != null || ItemPoolOn)
+            if (_itemPool != null)
             {
-                ItemPool.Close();
+                _itemPool.Close();
             }
 
             ChunkPool.Close();
+            MeshPool.Clear();
             MapRecycler.Close();
             _spareSlots = null;
             WarmupDone = false;
@@ -363,6 +364,9 @@ namespace ClassicUO.Game
                         }
                     }
                 }
+
+                // mobile_wall_order: the new graphics' heights and art
+                chunk?.RebuildCaps();
             }
 
             // the season's graphics change the tiledata flags the max-Z decision reads, without touching the tile lists
@@ -454,6 +458,8 @@ namespace ClassicUO.Game
         private void StageChunkLoading()
         {
             Map?.UpdateLoading(Player.X, Player.Y);
+            LookPrefetch.Drain(this);
+            AsyncTurn.Drain();
         }
 
         // 2. the item the player picked up and the server confirmed gone
@@ -592,7 +598,7 @@ namespace ClassicUO.Game
             _mobileClockStarted = true;
             _dueMobiles.Clear();
             long t0 = WorldEcs.MobileUpdateStats ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            Ecs.Clock.CollectDue(Time.Ticks, _dueMobiles);
+            Ecs.Clock.CollectDue(Time.Ticks, _dueMobiles, ClassicUO.Loop.VisualDue.Tracking);
 
             if (t0 != 0)
             {
@@ -639,7 +645,10 @@ namespace ClassicUO.Game
                 }
             }
 
-            NoteVisualTick(Ecs.Clock.NextVisualTick, ClassicUO.Loop.VisualSource.MobileAnim);
+            if (ClassicUO.Loop.VisualDue.Tracking)
+            {
+                NoteVisualTick(Ecs.Clock.NextVisualTick, ClassicUO.Loop.VisualSource.MobileAnim);
+            }
 
             if (AnimFrameCount.UseTables)
             {
@@ -677,7 +686,7 @@ namespace ClassicUO.Game
             }
         }
 
-        // present_on_change_anim_due (evloop-4): a due mobile's next visual change after its update this frame
+        // visual-due tracking (evloop-4): a due mobile's next visual change after its update this frame
         private static void NoteMobileVisual(Mobile mob)
         {
             if (!mob.IsDestroyed && mob.TryRecord(out Friflo.Engine.ECS.Entity e))
@@ -850,10 +859,7 @@ namespace ClassicUO.Game
                 _toRemove.Clear();
             }
 
-            if (ItemPoolOn)
-            {
-                ItemPool.Commit(Time.Ticks);
-            }
+            ItemPool.Commit(Time.Ticks);
 
             if (ActiveCheck)
             {
@@ -973,7 +979,7 @@ namespace ClassicUO.Game
 
         private long _checkTextSkips, _checkTextMoved;
 
-        /// <summary>CUO_W5_CHECK: the text layout the overhead text pass skipped (text_skip_expired) must place nothing.</summary>
+        /// <summary>CUO_W5_CHECK: the text layout the overhead text pass skipped (W5, expired texts) must place nothing.</summary>
         internal void CheckSkippedTextLayout(Entity e)
         {
             System.Span<(int X, int Y, int OffsetY)> before = stackalloc (int, int, int)[16];
@@ -1077,7 +1083,7 @@ namespace ClassicUO.Game
             if (isNew)
             {
                 // item_pool: a reused item comes back reset to a new Item's state
-                item = ItemPoolOn ? ItemPool.Take(Time.Ticks) : null;
+                item = ItemPool.Take(Time.Ticks);
 
                 if (item != null)
                 {
@@ -1088,6 +1094,8 @@ namespace ClassicUO.Game
                     item = Item.Create(this, serial);
                 }
 
+                // item_fade_in off: the new item is drawn at its target alpha from its first frame (GameScene.ProcessAlpha)
+                item.AlphaSnap = !ItemFadeIn.Enabled;
                 Items.Add(item);
             }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 using System;
-using System.Buffers;
+using Uo.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using ClassicUO.Assets;
@@ -39,9 +39,11 @@ namespace ClassicUO.Game.Scenes
             public byte Tile;
         }
 
-        public Entry[] Entries = new Entry[16];
+        private const int InitialEntries = 16, InitialInstances = 32;
+
+        public Entry[] Entries = new Entry[InitialEntries];
         public int Count;
-        public SpriteInstance[] Instances = new SpriteInstance[32];
+        public SpriteInstance[] Instances = new SpriteInstance[InitialInstances];
         public int InstanceCount;
         // entries of tile bit b: [TileStart[b], TileStart[b + 1])
         public readonly int[] TileStart = new int[65];
@@ -125,14 +127,14 @@ namespace ClassicUO.Game.Scenes
         {
             if (Count == Entries.Length)
             {
-                Entries = Grow(Entries, Count, Count * 2);
+                Entries = Grow(Entries, Count, Count * 2, InitialEntries);
                 // entries past Count read as new ones (Reset clears only up to Count); a pooled array may hold old values
                 Array.Clear(Entries, Count, Entries.Length - Count);
             }
 
             if (InstanceCount + instances.Length > Instances.Length)
             {
-                Instances = Grow(Instances, InstanceCount, Math.Max(Instances.Length * 2, InstanceCount + instances.Length));
+                Instances = Grow(Instances, InstanceCount, Math.Max(Instances.Length * 2, InstanceCount + instances.Length), InitialInstances);
             }
 
             ref Entry e = ref Entries[Count++];
@@ -144,25 +146,25 @@ namespace ClassicUO.Game.Scenes
             return ref e;
         }
 
-        // The arrays a build outgrows go back to the shared pool and the bigger one comes from it, so a chunk's growth reuses
+        // The arrays a build outgrows go back to the pool and the bigger one comes from it, so a chunk's growth reuses
         // what another chunk's growth gave up instead of leaving it to the collector (perf-alloc-sites: GpuItemCache.Add's
-        // Array.Resize on the Gpu ls_walk). Rent may return a longer array; only pool-sized arrays (16, 32, ... elements: the
-        // first Entries and Instances arrays, and every rented one) are returned.
-        private static T[] Grow<T>(T[] old, int used, int size)
+        // Array.Resize on the Gpu ls_walk). Main thread only, so the per-thread family (large ones go to LargeBufferPool).
+        // The first arrays are allocated, not rented, and every rent is longer than them: only rented arrays go back.
+        private static T[] Grow<T>(T[] old, int used, int size, int initialLength)
         {
-            T[] bigger = ArrayPool<T>.Shared.Rent(size);
+            T[] bigger = BufferPool.Rent<T>(size);
             Array.Copy(old, bigger, used);
 
-            if (old.Length >= 16 && System.Numerics.BitOperations.IsPow2(old.Length))
+            if (old.Length > initialLength)
             {
-                ArrayPool<T>.Shared.Return(old);
+                BufferPool.Return(old);
             }
 
             return bigger;
         }
     }
 
-    // W4: ground-item chunk caching in the Gpu world prepare (setting gpu_prepare_item_cache). W1's skip machinery
+    // W4: ground-item chunk caching in the Gpu world prepare. W1's skip machinery
     // (GameSceneGpuPrepare) applied to settled ground items:
     //   - a chunk's tiles whose only unbaked objects are plain ground items (not corpses, multis, animated art, foliage,
     //     internal, translucent or roof items; no text, no object handles; settled at full alpha below the max Z and the
@@ -177,11 +179,11 @@ namespace ClassicUO.Game.Scenes
     //   - the cached instances go into the capture where the walk would have queued the items (the statics render list's
     //     length when the tile is reached), so the dynamic buffer's order, and with it equal-depth ties, is unchanged; their
     //     lights are added at the same point. DrawnFrame is stamped as the walk does;
-    //   - E7 (gpu_prepare_item_cache_mixed): a tile whose other unbaked objects are items the cache can't hold (corpses,
+    //   - E7: a tile whose other unbaked objects are items the cache can't hold (corpses,
     //     multis, animated / foliage / translucent / roof items, text, fading, ...) that never end the tile's walk is served
     //     too: those items are walked alone where they lie in the tile list, between the cached runs before and after them.
     //     A tile that also holds mobiles walks them in the same pass, in tile order with those items.
-    //   - E6 (gpu_prepare_item_cache_effects): graphic effects (GameEffect) don't count as unbaked objects of a tile for the cache,
+    //   - E6: graphic effects (GameEffect) don't count as unbaked objects of a tile for the cache,
     //     and don't re-extract a chunk when they join or leave a tile (Chunk.GpuEffectsIgnored). A served tile holding effects
     //     (Chunk.GpuEffectMask, rebuilt with the masks) walks them alone, in tile order with its mobiles and walked-alone items:
     //     an effect never ends a tile's walk and goes to the effects list (or the transparent one when its alpha isn't full),
@@ -208,9 +210,8 @@ namespace ClassicUO.Game.Scenes
 
         private bool _gpuItemCacheOn, _gpuItemCheckNow;
         private int _gpuItemGeneration;
-        private bool _gpuItemKeyOn, _gpuItemKeyGray, _gpuItemKeyRange, _gpuItemKeyMixed, _gpuItemKeyEffects, _gpuItemKeyGen, _gpuItemKeyGeo;
-        // pa-gpusig (GpuItemGen): the switch this pass, the prepare pass count, the player's range key this pass
-        private bool _gpuItemGenOn;
+        private bool _gpuItemKeyGray, _gpuItemKeyRange, _gpuItemKeyGeo;
+        // pa-gpusig (GpuItemGen): the prepare pass count, the player's range key this pass
         private uint _gpuItemPrepPass;
         private ulong _gpuItemRangeKey;
         private Uo.Render.WorldRenderer _gpuItemKeyWorld;
@@ -249,46 +250,30 @@ namespace ClassicUO.Game.Scenes
             }
 
             var profile = ProfileManager.CurrentProfile;
-            bool want = Settings.GlobalSettings.GpuPrepareItemCache;
             bool gray = _world.Player.IsDead && profile.EnableBlackWhiteEffect;
             bool range = profile.NoColorObjectsOutOfRange;
-            bool mixed = Settings.GlobalSettings.GpuPrepareItemCacheMixed;
-            bool effects = want && Settings.GlobalSettings.GpuPrepareItemCacheEffects;
-            bool gen = GpuItemGen.Enabled;
             var world = _gpuWorld.World;
             // clip-2: cached item instances carry the depth model's shape bits only when depth_model is on
             bool geo = DepthModel.On;
 
-#if CUO_DEVTOOLS
-            if (GpuItemGen.Check)
-            {
-                GpuItemGen.Report(gen);
-            }
-#endif
-
-            if (want != _gpuItemKeyOn || gray != _gpuItemKeyGray || range != _gpuItemKeyRange || mixed != _gpuItemKeyMixed ||
-                effects != _gpuItemKeyEffects || gen != _gpuItemKeyGen || geo != _gpuItemKeyGeo || !ReferenceEquals(world, _gpuItemKeyWorld) || !ReferenceEquals(world?.Pack, _gpuItemKeyPack))
+            if (gray != _gpuItemKeyGray || range != _gpuItemKeyRange || geo != _gpuItemKeyGeo ||
+                !ReferenceEquals(world, _gpuItemKeyWorld) || !ReferenceEquals(world?.Pack, _gpuItemKeyPack))
             {
                 _gpuItemKeyGeo = geo;
                 _gpuItemGeneration++;
-                _gpuItemKeyGen = gen;
-                _gpuItemKeyOn = want;
                 _gpuItemKeyGray = gray;
                 _gpuItemKeyRange = range;
-                _gpuItemKeyMixed = mixed;
-                _gpuItemKeyEffects = effects;
-                Chunk.GpuEffectsIgnored = effects;
+                Chunk.GpuEffectsIgnored = true;
                 _gpuItemKeyWorld = world;
                 _gpuItemKeyPack = world?.Pack; // a facet change keeps the world pass but swaps its pack
             }
 
-            if (!want || useHandles || !_gpuSkipActive || world == null)
+            if (useHandles || !_gpuSkipActive || world == null)
             {
                 return;
             }
 
             _gpuItemCacheOn = true;
-            _gpuItemGenOn = gen;
             _gpuItemRangeKey = range ? GpuItemGen.RangeKey(_world) : 0;
             _gpuSelContainer = SelectedObject.SelectedContainer;
 
@@ -404,8 +389,6 @@ namespace ClassicUO.Game.Scenes
             Uo.Pack.SpriteEntry[] art = _gpuArt;
             int offX = _offset.X, offY = _offset.Y;
             bool transient = false;
-            bool mixed = _gpuItemKeyMixed;
-            bool fx = _gpuItemKeyEffects;
             ulong mergeCells = TileWalk.MergeCells(chunk);
             ulong walk = chunk.GpuWalkMask;
 
@@ -426,7 +409,7 @@ namespace ClassicUO.Game.Scenes
                 for (GameObject obj = TileWalk.Open(chunk, b, mergeCells, out TileWalk tileWalk, out bool mergedWalk, out TileListObject list); obj != null; obj = mergedWalk ? tileWalk.Next() : list = list.TNext)
                 {
                     // mobiles are walked on their own (GpuServeCachedTile's callers), E6: effects too
-                    if (IsGpuBaked(obj) || obj is Mobile || fx && obj is GameEffect)
+                    if (IsGpuBaked(obj) || obj is Mobile || obj is GameEffect)
                     {
                         continue;
                     }
@@ -446,7 +429,7 @@ namespace ClassicUO.Game.Scenes
                     }
 
                     // E7: the tile is still served, this item walked alone
-                    if (mixed && GpuItemWalksAlone(obj))
+                    if (GpuItemWalksAlone(obj))
                     {
                         alone = true;
 
@@ -465,7 +448,7 @@ namespace ClassicUO.Game.Scenes
 
                 for (GameObject obj = TileWalk.Open(chunk, b, mergeCells, out TileWalk tileWalk, out bool mergedWalk, out TileListObject list); obj != null; obj = mergedWalk ? tileWalk.Next() : list = list.TNext)
                 {
-                    if (IsGpuBaked(obj) || obj is Mobile || fx && obj is GameEffect)
+                    if (IsGpuBaked(obj) || obj is Mobile || obj is GameEffect)
                     {
                         continue;
                     }
@@ -558,15 +541,9 @@ namespace ClassicUO.Game.Scenes
             {
                 BuildGpuItemCache(chunk, cache);
             }
-            else if (_gpuItemGenOn && cache.RenderGen != chunk.GpuItemRenderGen)
+            else if (cache.RenderGen != chunk.GpuItemRenderGen)
             {
                 // pa-gpusig: an item changed in place since the build (GpuItemGen.Touch)
-#if CUO_DEVTOOLS
-                if (GpuItemGen.Check)
-                {
-                    GpuItemGen.CountGenRebuild(GpuItemAnySignatureChanged(chunk, cache));
-                }
-#endif
                 BuildGpuItemCache(chunk, cache);
             }
             else if (cache.PrepPass + 1 != _gpuItemPrepPass)
@@ -631,8 +608,7 @@ namespace ClassicUO.Game.Scenes
             // tiles with mobiles stay in the walk, which then skips their items; E7: a tile with walked-alone items leaves it
             // even with mobiles (GpuServeMixedTile walks them, in tile order with those items)
             // E6: so does a tile with effects (walked alone too, in the same pass)
-            ulong fxTiles = _gpuItemKeyEffects ? chunk.GpuEffectMask : 0;
-            walkTiles &= ~(serve & ~(chunk.GpuMobileMask & ~(cache.WalkTiles | fxTiles)));
+            walkTiles &= ~(serve & ~(chunk.GpuMobileMask & ~(cache.WalkTiles | chunk.GpuEffectMask)));
             _gpuServeTiles = serve;
         }
 
@@ -640,15 +616,9 @@ namespace ClassicUO.Game.Scenes
         // is served this pass (not a check pass's expectation), so a passed poll is remembered.
         private bool GpuItemTileValid(Chunk chunk, GpuItemCache cache, int b, int s, int e, bool serving)
         {
-            switch (GpuItemGen.Decide(_gpuItemGenOn, chunk, cache, b, _gpuItemKeyRange, _gpuItemRangeKey))
+            switch (GpuItemGen.Decide(chunk, cache, b, _gpuItemKeyRange, _gpuItemRangeKey))
             {
                 case GpuItemGen.TileCheck.Trust:
-#if CUO_DEVTOOLS
-                    if (GpuItemGen.Check)
-                    {
-                        GpuItemGenJudge(chunk, cache, s, e);
-                    }
-#endif
                     return true;
 
                 case GpuItemGen.TileCheck.Fallback:
@@ -658,29 +628,13 @@ namespace ClassicUO.Game.Scenes
 
             if (!GpuItemTileValidSig(chunk, cache, s, e))
             {
-#if CUO_DEVTOOLS
-                if (_gpuItemGenOn && GpuItemGen.Check)
-                {
-                    GpuItemGen.CountFallback();
-                }
-#endif
                 return false;
             }
 
-            if (_gpuItemGenOn)
+            // pa-gpusig: a polled tile (the walk had it since its last check) that passed is trusted again
+            if (serving)
             {
-                // pa-gpusig: a polled tile (the walk had it since its last check) that passed is trusted again
-                if (serving)
-                {
-                    cache.PollTiles &= ~(1UL << b);
-                }
-
-#if CUO_DEVTOOLS
-                if (GpuItemGen.Check)
-                {
-                    GpuItemGen.CountPolled();
-                }
-#endif
+                cache.PollTiles &= ~(1UL << b);
             }
 
             return true;
@@ -696,55 +650,10 @@ namespace ClassicUO.Game.Scenes
                 _gpuItemFallbackTotal++;
             }
 
-#if CUO_DEVTOOLS
-            if (GpuItemGen.Check)
-            {
-                GpuItemGen.CountFallback();
-            }
-#endif
             return false;
         }
 
-#if CUO_DEVTOOLS
-        // CLEANUP(release): CUO_GPU_SIG_CHECK: the old decision next to a trusted tile: every entry whose signature changed
-        // (or that left the chunk) is a mismatch
-        private void GpuItemGenJudge(Chunk chunk, GpuItemCache cache, int s, int e)
-        {
-            GpuItemGen.CountTrusted(e - s);
-
-            for (int i = s; i < e; i++)
-            {
-                ref GpuItemCache.Entry en = ref cache.Entries[i];
-                Item item = en.Item;
-                GpuItemSignature(item, out ulong a, out ulong b);
-                bool otherChunk = !ReferenceEquals(item.TileChunk, chunk);
-
-                if (a != en.Sig0 || b != en.Sig1 || otherChunk)
-                {
-                    GpuItemGen.Mismatch(item, chunk, en.Tile, en.Sig0, en.Sig1, a, b, otherChunk);
-                }
-            }
-        }
-
-        // CLEANUP(release): CUO_GPU_SIG_CHECK: a generation rebuild that the signatures would not have asked for
-        private bool GpuItemAnySignatureChanged(Chunk chunk, GpuItemCache cache)
-        {
-            for (int i = 0; i < cache.Count; i++)
-            {
-                ref GpuItemCache.Entry en = ref cache.Entries[i];
-                GpuItemSignature(en.Item, out ulong a, out ulong b);
-
-                if (a != en.Sig0 || b != en.Sig1 || !ReferenceEquals(en.Item.TileChunk, chunk))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-#endif
-
-        // The served entries' signatures still match (the switch off, or a polled tile).
+        // The served entries' signatures still match (a polled tile, or a chunk marked since the prepare).
         private bool GpuItemTileValidSig(Chunk chunk, GpuItemCache cache, int s, int e)
         {
             for (int i = s; i < e; i++)
@@ -837,7 +746,7 @@ namespace ClassicUO.Game.Scenes
 
             FrameStats.Inc(FrameCounter.ItemCacheTiles);
 
-            if (((cache.WalkTiles | (_gpuItemKeyEffects ? chunk.GpuEffectMask : 0)) & 1UL << b) == 0)
+            if (((cache.WalkTiles | chunk.GpuEffectMask) & 1UL << b) == 0)
             {
                 GpuQueueCachedEntries(cache, s, e);
 
@@ -860,7 +769,7 @@ namespace ClassicUO.Game.Scenes
 
             int w = cache.WalkStart[b], wEnd = cache.WalkStart[b + 1];
             FrameStats.Add(FrameCounter.ItemCacheWalked, wEnd - w);
-            bool effects = _gpuItemKeyEffects && (chunk.GpuEffectMask & 1UL << b) != 0;
+            bool effects = (chunk.GpuEffectMask & 1UL << b) != 0;
 
             if ((chunk.GpuMobileMask & 1UL << b) != 0 || effects)
             {
@@ -1421,7 +1330,7 @@ namespace ClassicUO.Game.Scenes
             bool updatePosition = UpdateDrawPosition;
             var foliage = FoliageIndex;
             long alphaTimer = _alphaTimer;
-            int lightBase = _lightCount;
+            int lightBase = LightCount;
             int alphaSteps = _gpuAlphaSteps;
             int fallbacks = _gpuItemFallbackTotal;
             int uploads = ClassicUO.Renderer.TextureUploads.Epoch;
@@ -1515,7 +1424,7 @@ namespace ClassicUO.Game.Scenes
 
                 got.CopyTo(st.Inst);
                 _gpuProbeInstCount = got.Length;
-                _gpuProbeLightCount = _lightCount - lightBase;
+                _gpuProbeLightCount = LightCount - lightBase;
                 _gpuProbeLightBase = lightBase;
 
                 if (st.Lights.Length < _gpuProbeLightCount)
@@ -1697,7 +1606,7 @@ namespace ClassicUO.Game.Scenes
                 _gpuItemCheckSample ??= $"collected: statics {_gpuProbeStatics}/{_gpuStatics.Count}, multis {_gpuProbeMultis}/{_gpuMeshMultis.Count}, foliage {_gpuProbeFoliage}/{_gpuFoliage.Count} (served/full)";
             }
 
-            int refLights = _lightCount - _gpuProbeLightBase;
+            int refLights = LightCount - _gpuProbeLightBase;
             bool lightsDiffer = refLights != _gpuProbeLightCount;
 
             for (int i = 0; !lightsDiffer && i < _gpuProbeLightCount; i++)

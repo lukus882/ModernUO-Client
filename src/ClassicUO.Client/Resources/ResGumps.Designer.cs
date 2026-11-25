@@ -1692,11 +1692,11 @@ namespace ClassicUO.Resources {
         }
 
         /// <summary>
-        ///   Looks up a localized string similar to Uncapped FPS (no frame limiter).
+        ///   Looks up a localized string similar to Off.
         /// </summary>
-        public static string UncapFPS {
+        public static string FPSLimitOff {
             get {
-                return ResourceManager.GetString("UncapFPS", resourceCulture);
+                return ResourceManager.GetString("FPSLimitOff", resourceCulture);
             }
         }
 
@@ -4703,24 +4703,6 @@ namespace ClassicUO.Resources {
         public static string YourCurrentChannel {
             get {
                 return ResourceManager.GetString("YourCurrentChannel", resourceCulture);
-            }
-        }
-        
-        /// <summary>
-        ///   Looks up a localized string similar to Your current channel:.
-        /// </summary>
-        public static string ReloadOurAssets {
-            get {
-                return ResourceManager.GetString("ReloadOurAssets", resourceCulture);
-            }
-        }
-        
-        /// <summary>
-        ///   Looks up a localized string similar to Your current channel:.
-        /// </summary>
-        public static string OurAssetsReloaded {
-            get {
-                return ResourceManager.GetString("OurAssetsReloaded", resourceCulture);
             }
         }
     }

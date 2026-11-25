@@ -32,7 +32,34 @@ namespace ClassicUO.UnitTests.Ecs
             "world_entity_index",
             "ecs_item_draw_row",
             "gpu_ecs_sprites",
-            "legacy_ecs_sprites"
+            "legacy_ecs_sprites",
+            // retired after T9, default on since late October 2026
+            "gpu_prepare_skip_baked",
+            "gpu_prepare_item_cache",
+            "gpu_prepare_item_cache_mixed",
+            "gpu_prepare_item_cache_effects",
+            "text_skip_expired",
+            // baked in after quiet-1115 (render wave)
+            "world_fill_diamond",
+            "pick_early_reject",
+            "item_offset_flag",
+            "render_view_reuse",
+            "upload_skip_unchanged",
+            "ui_render_cache",
+            "item_pool",
+            // baked in after quiet-1115 (event loop)
+            "event_loop",
+            "present_on_change",
+            "present_on_change_anim_due",
+            "event_loop_idle_redraw_ms",
+            // baked in after quiet-1118 (world text)
+            "text_prune_expired",
+            "text_tail_cache",
+            // folded into light_occlusion (2026-11-22)
+            "light_occlusion_surface_only",
+            // baked in after quiet-1123
+            "walk_chunk_z",
+            "anim_async_turn"
         };
 
         [Fact]
@@ -56,6 +83,32 @@ namespace ClassicUO.UnitTests.Ecs
 
                 settings.Should().NotBeNull();
                 settings.Username.Should().Be("tester");
+                settings.FPS.Should().Be(144);
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void A_Settings_File_With_Light_Occlusion_Surface_Only_Keeps_Light_Occlusion(bool lightOcclusion)
+        {
+            // light_occlusion_surface_only was folded into light_occlusion: an old file naming both loads, light_occlusion
+            // keeps its value
+            string path = Path.Combine(Path.GetTempPath(), $"cuo-removed-keys-{System.Guid.NewGuid():N}.json");
+
+            try
+            {
+                File.WriteAllText(path, "{\n  \"light_occlusion\": " + (lightOcclusion ? "true" : "false") +
+                                        ",\n  \"light_occlusion_surface_only\": true,\n  \"fps\": 144\n}\n");
+
+                Settings settings = ConfigurationResolver.Load(path, SettingsJsonContext.RealDefault.Settings);
+
+                settings.Should().NotBeNull();
+                settings.LightOcclusion.Should().Be(lightOcclusion);
                 settings.FPS.Should().Be(144);
             }
             finally

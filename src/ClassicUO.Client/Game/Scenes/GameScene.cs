@@ -48,7 +48,7 @@ namespace ClassicUO.Game.Scenes
         private const float MAX_LAYER_DEPTH = 0x8000;
         private uint _time_cleanup = Time.Ticks + 5000;
         private bool _alphaChanged;
-        // present_on_change_anim_due: the last list fill walked an animated static or item (tiledata Animation flag); kept
+        // visual-due tracking: the last list fill walked an animated static or item (tiledata Animation flag); kept
         // until the next fill, so a frame that reuses the list keeps it
         private bool _animatedArtInView;
         private long _alphaTimer;
@@ -56,10 +56,20 @@ namespace ClassicUO.Game.Scenes
         private HealthLinesManager _healthLinesManager;
 
         private Point _lastSelectedMultiPositionInHouseCustomization;
-        private int _lightCount;
-        private readonly LightData[] _lights = new LightData[
-            LightsLoader.MAX_LIGHTS_DATA_INDEX_COUNT
-        ];
+        private readonly FrameLights _frameLights = new FrameLights(LightsLoader.MAX_LIGHTS_DATA_INDEX_COUNT);
+#if CUO_DEVTOOLS
+        // LightFrameLog: the light configuration the composite uses and the one the light target was drawn for (0 none,
+        // 1 darkness, 2 alternative)
+        private int _composeMode, _lightTargetMode;
+#endif
+        // counts the drawn frames (Draw past the death screen); the light pass draws only its own frame's lights
+        private uint _lightsFrame;
+        // chunk_lights: the light view for the radius cull and the priorities of the ranked light list, once per light frame
+        private uint _lightViewFrame;
+        private int _lvLeft, _lvTop, _lvRight, _lvBottom, _lvPx, _lvPy;
+        // light_range (LightRange): this frame's range limit and budget are on; the range in tiles
+        private bool _lightRange;
+        private int _lvRange;
         private Item _multi;
         private Rectangle _rectangleObj = Rectangle.Empty,
             _rectanglePlayer;
@@ -69,7 +79,7 @@ namespace ClassicUO.Game.Scenes
         internal long PingDueTick => _timePing;
 
         /// <summary>
-        /// present_on_change: GameController sends the ping after its draw decision (ServicePing), so it can hold it until
+        /// present-on-change: GameController sends the ping after its draw decision (ServicePing), so it can hold it until
         /// after a Present that is about to happen; the scene then does not send it from Update.
         /// </summary>
         internal bool LoopSendsPing;
@@ -177,8 +187,6 @@ namespace ClassicUO.Game.Scenes
 
                 Client.Game.SetWindowSize(w, h);
             }
-
-            Plugin.OnConnected();
         }
 
         private void ChatOnMessageReceived(object sender, MessageEventArgs e)
@@ -326,6 +334,9 @@ namespace ClassicUO.Game.Scenes
 
             // T9 S9: the house placement preview's record, when the scene goes while placing
             _world.Ecs.ReleasePreviews(this);
+            // light_occlusion_bake's atlas; light_occlusion_cache's entries (their objects)
+            DisposeLightBake();
+            _loTable.Reset();
 
 
             ProfileManager.CurrentProfile.GameWindowPosition = new Point(
@@ -350,12 +361,6 @@ namespace ClassicUO.Game.Scenes
             Client.Game.UO.Arts?.CancelPending();
             Client.Game.UO.Texmaps?.CancelPending();
             Client.Game.UO.Animations?.CancelPending();
-
-            try
-            {
-                Plugin.OnDisconnected();
-            }
-            catch { }
 
             _world.TargetManager.Reset();
 
@@ -419,7 +424,7 @@ namespace ClassicUO.Game.Scenes
                         200,
                         string.Format(
                             ResGeneral.ConnectionLost0,
-                            StringHelper.AddSpaceBeforeCapital(e.ToString())
+                            NetClient.Socket.DisconnectReason ?? StringHelper.AddSpaceBeforeCapital(e.ToString())
                         ),
                         s =>
                         {
@@ -465,19 +470,64 @@ namespace ClassicUO.Game.Scenes
         }
 
         internal (byte Id, ushort Color, bool IsHue, int X, int Y) LightAt(int i) =>
-            (_lights[i].ID, _lights[i].Color, _lights[i].IsHue, _lights[i].DrawX, _lights[i].DrawY);
+            (_frameLights[i].ID, _frameLights[i].Color, _frameLights[i].IsHue, _frameLights[i].DrawX, _frameLights[i].DrawY);
 
-        internal void TruncateLights(int count) => _lightCount = Math.Min(_lightCount, Math.Max(count, 0));
+        internal int LightCount => _frameLights.Count;
+
+        internal void TruncateLights(int count) => _frameLights.Truncate(count);
 
         public void AddLight(GameObject obj, GameObject lightObject, int x, int y)
         {
+#if CUO_DEVTOOLS
+            if (LightSlotDiag.Armed)
+            {
+                byte outcome = AddLightCore(obj, lightObject, x, y);
+
+                if (outcome != 1)
+                {
+                    LightSlotDiag.Record(obj, lightObject, x, y, outcome, outcome == LightSlotDiag.Added ? _frameLights[_frameLights.Count - 1].ID : (byte)255);
+                }
+
+                return;
+            }
+#endif
+            AddLightCore(obj, lightObject, x, y);
+        }
+
+        // chunk_lights: the visible world in the light list's coordinates (the walk's rectangle without its tile of slack) and
+        // the player's light position, once per light frame
+        private void SetLightView()
+        {
+            _lightViewFrame = _lightsFrame;
+            Point vMin = Camera.ScreenToWorld(Point.Zero);
+            Point vMax = Camera.ScreenToWorld(new Point(Camera.Bounds.Width, Camera.Bounds.Height));
+            _lvLeft = vMin.X;
+            _lvTop = vMin.Y;
+            _lvRight = vMax.X;
+            _lvBottom = vMax.Y;
+            _lvPx = _world.Player != null ? _world.Player.RealScreenPosition.X + 22 : (vMin.X + vMax.X) >> 1;
+            _lvPy = _world.Player != null ? _world.Player.RealScreenPosition.Y + 22 : (vMin.Y + vMax.Y) >> 1;
+
+            if (_lightMargin < 0)
+            {
+                _lightMargin = ViewMargin.LightMargin(Client.Game.UO.FileManager.Lights.MaxExtent(LightsLoader.MAX_LIGHTS_DATA_INDEX_COUNT));
+            }
+
+            // light_range: the zoom-1 view is the game window's size in screen pixels
+            _lvRange = LightRange.Range(Settings.GlobalSettings?.LightRangeTiles ?? 0,
+                LightRange.AutoRange(Camera.Bounds.Width, Camera.Bounds.Height, _lightMargin));
+        }
+
+        // 0 added, 1 lights off, 3 hidden by an object above, 4 light index out of range, 5 its halo
+        // cannot reach the view (view_margin), 6 past light_range's range (LightSlotDiag)
+        private byte AddLightCore(GameObject obj, GameObject lightObject, int x, int y)
+        {
             if (
-                _lightCount >= LightsLoader.MAX_LIGHTS_DATA_INDEX_COUNT
-                || !UseLights && !UseAltLights
+                !UseLights && !UseAltLights
                 || obj == null
             )
             {
-                return;
+                return 1;
             }
 
             bool canBeAdded = true;
@@ -485,6 +535,9 @@ namespace ClassicUO.Game.Scenes
             int testX = obj.X + 1;
             int testY = obj.Y + 1;
 
+            // light_occlusion keeps this whole-light rejection for now (review P1 #3, round 5): it hides the lit windows under
+            // a roof eave (Moonglow house by the street lamps), whose glow the cover test alone drew over the roof in front.
+            // It goes when the occluder rule hides glow over intervening faces, not only over the light point
             TileListObject tile = _world.Map.GetTile(testX, testY);
 
             if (tile != null)
@@ -517,15 +570,13 @@ namespace ClassicUO.Game.Scenes
 
             if (canBeAdded)
             {
-                ref LightData light = ref _lights[_lightCount];
+                ref FrameLights.Entry light = ref _frameLights.Next();
+                light.Share = 1f;
 
                 ushort graphic = lightObject.Graphic;
 
-                if (
-                    graphic >= 0x3E02 && graphic <= 0x3E0B
-                    || graphic >= 0x3914 && graphic <= 0x3929
-                    || graphic == 0x0B1D
-                )
+                // the light index rules live in LightEmitters, so chunk_lights' emitter table follows them
+                if (LightEmitters.ForcedLight2(graphic))
                 {
                     light.ID = 2;
                 }
@@ -590,10 +641,10 @@ namespace ClassicUO.Game.Scenes
 
                 if (ProfileManager.CurrentProfile.UseColoredLights)
                 {
-                    if (light.ID > 200)
+                    if (LightEmitters.ColoredIndex(light.ID, out byte shape, out ushort tint))
                     {
-                        light.Color = (ushort)(light.ID - 200);
-                        light.ID = 1;
+                        light.Color = tint;
+                        light.ID = shape;
                     }
 
                     if (LightColors.GetHue(graphic, out ushort color, out bool ishue))
@@ -605,7 +656,7 @@ namespace ClassicUO.Game.Scenes
 
                 if (light.ID >= LightsLoader.MAX_LIGHTS_DATA_INDEX_COUNT)
                 {
-                    return;
+                    return 4;
                 }
 
                 if (light.Color != 0)
@@ -615,8 +666,51 @@ namespace ClassicUO.Game.Scenes
 
                 light.DrawX = x;
                 light.DrawY = y;
-                _lightCount++;
+                light.Source = obj;
+                light.SrcX = obj.X;
+                light.SrcY = obj.Y;
+                light.SrcZ = obj.Z;
+
+                // chunk_lights: a light whose halo cannot reach the visible world takes no slot
+                if (_lightViewFrame != _lightsFrame)
+                {
+                    SetLightView();
+                }
+
+                Client.Game.UO.FileManager.Lights.Extent(light.ID, out int lw, out int lh);
+
+                if (!ViewMargin.LightReaches(x, y, lw, lh, _lvLeft, _lvTop, _lvRight, _lvBottom))
+                {
+                    return 5;
+                }
+
+                // light_range: no slot past the range, a fade over its last tiles
+                if (_lightRange || LightRange.Check)
+                {
+                    float d = LightRange.TileDistance(x, y, _lvPx, _lvPy);
+
+                    if (!LightRange.InRange(d, _lvRange))
+                    {
+#if CUO_DEVTOOLS
+                        _lrDropped++;
+#endif
+                        if (_lightRange)
+                        {
+                            return 6;
+                        }
+                    }
+                    else if (_lightRange)
+                    {
+                        light.Share = LightRange.RangeShare(d, _lvRange);
+                    }
+                }
+
+                _frameLights.Commit(FrameLights.Priority(x, y, _lvLeft, _lvTop, _lvRight, _lvBottom, _lvPx, _lvPy));
+
+                return 0;
             }
+
+            return 3;
         }
 
         private void FillGameObjectList()
@@ -626,6 +720,7 @@ namespace ClassicUO.Game.Scenes
             FrameStats.Inc(FrameCounter.PrepareRuns);
             _renderLists.Clear();
             _visibleChunks.Clear();
+            _occChunks.Clear();
 
             _foliageCount = 0;
             _drawFrame++;
@@ -637,7 +732,6 @@ namespace ClassicUO.Game.Scenes
             }
 
             PickSkip.BeginFill(UIManager.IsMouseOverWorld);
-            ItemOffsets.BeginFrame();
             PickBox.BeginFill();
 
             // T6a: the tile lists exactly as this frame's walk (both renderers) is about to read them
@@ -648,11 +742,10 @@ namespace ClassicUO.Game.Scenes
 
             long setupStart = FrameStats.Stamp();
             BeginMeshHueFrame();
-            BeginMeshVisFrame();
             // while the world settle gate holds the last frame nobody sees the fades: alphas jump to their targets, so the
             // first frame after the hold doesn't show statics of freshly loaded chunks fading in (they start at 0)
             _snapAlphas = _settle.Holding;
-            int fadeSteps = FadeSteps(Time.Ticks, ref _alphaTimer, Client.Game.DisplayCapActive);
+            int fadeSteps = FadeSteps(Time.Ticks, ref _alphaTimer, Client.Game.DisplayCapActive || FadeTiming.TimeBased);
             _alphaStepSize = 25 * Math.Max(1, fadeSteps);
             _alphaChanged = fadeSteps != 0 || _snapAlphas;
 
@@ -684,14 +777,8 @@ namespace ClassicUO.Game.Scenes
             GetViewPort();
             GpuPrepareBegin();
             // perf-16 world_fill_diamond: walk only the square's tiles that can reach the screen (FillDiamond)
-            bool diamondOn = FillDiamond.Enabled;
-            FillDiamond.Bands diamond = BeginFillDiamond(diamondOn);
+            FillDiamond.Bands diamond = BeginFillDiamond();
             bool gpuFill = _gpuWorld != null;
-            // CUO_FILL_DIAMOND_CHECK: this fill walks the whole square and judges what the diamond would skip
-            bool diamondCheck = diamondOn && FillDiamond.BeginCheckFrame();
-#if CUO_DEVTOOLS
-            _diamondSelection = SelectedObject.Object;
-#endif
 
             if (UpdateDrawPosition)
             {
@@ -752,13 +839,23 @@ namespace ClassicUO.Game.Scenes
             long loopStart = FrameStats.AddSince(FramePhase.PrepSetup, setupStart);
             map.DrawPending = 0;
 
+            if (Map.Map.RingPrefetch)
+            {
+                map.RequestRing(minChunkX, minChunkY, maxChunkX, maxChunkY, Time.Ticks);
+            }
+
             // FrameStats per chunk (masks, walk, hidden) only for the Gpu world and in detail mode. Legacy times the whole
             // chunk loop as PrepWalk, without two timestamps per chunk (~1,400 chunks at the 4K zoom-out, each
             // Stopwatch.GetTimestamp a P/Invoke with a GC poll after it)
             bool chunkStamps = FrameStats.On && (_gpuWorld != null || FrameStats.Detail);
             int nTiles = 0;
+            int nFillChunks = 0, nWalkBand = 0, nHiddenBand = 0;
             // clip-4: meshes built with the other depth_model setting are rebuilt (their vertices carry the shapes or not)
             bool meshGeo = DepthModel.On;
+            // wet_surface_depth changes only the geo meshes' wet flats
+            bool meshWet = WetSurfaceDepth.On;
+            // atlas_lru: a Legacy mesh drawing from a freed art/texmap page is rebuilt (the Gpu world doesn't draw meshes)
+            int atlasEpoch = ClassicUO.Renderer.Animations.AtlasPageClock.FreedEpoch;
 
             for (var chunkX = minChunkX; chunkX <= maxChunkX; chunkX++)
             {
@@ -769,17 +866,31 @@ namespace ClassicUO.Game.Scenes
                         continue;
 
                     // perf-16/perf-18 world_fill_diamond: the tiles this fill walks and the (wider, Gpu) tiles its hidden pass
-                    // visits. A chunk with neither can neither draw nor hide anything: no chunk-level work for it. A check
-                    // frame (CUO_FILL_DIAMOND_CHECK) does everything and judges what the masks leave out.
-                    ulong inWalk = FillDiamond.ChunkMasks(diamondOn, gpuFill, chunkX, chunkY, in diamond, out ulong inHidden);
+                    // visits. A chunk with neither can neither draw nor hide anything: no chunk-level work for it.
+                    // the S band comes from the chunk's recorded Z range (GameSceneWalkChunkZ)
+                    ulong inWalk = ZBandChunkMasks(chunk, chunkX, chunkY, gpuFill, in diamond, out ulong inHidden, out bool zForce);
 
-                    if (inHidden == 0 && !diamondCheck)
+                    inWalk = WalkChunkMask(chunk, chunkX, chunkY, inWalk);
+#if CUO_DEVTOOLS
+                    ulong fullWalk = inWalk;
+#endif
+                    // view_margin_walk: margin tiles only where an object can reach the view (GameSceneMarginWalk)
+                    inWalk = MarginWalkTiles(chunk, chunkX, chunkY, inWalk, out ulong ringWalk);
+
+                    if (inHidden == 0)
                         continue;
 
+                    nFillChunks++;
+                    nWalkBand += System.Numerics.BitOperations.PopCount(inWalk);
+                    nHiddenBand += System.Numerics.BitOperations.PopCount(inHidden);
+
                     // Build chunk mesh if dirty
-                    if (chunk.Mesh.IsDirty || chunk.Mesh.BuiltGeo != meshGeo)
+                    if (chunk.Mesh.IsDirty || chunk.Mesh.BuiltGeo != meshGeo || (meshGeo && chunk.Mesh.BuiltWet != meshWet) ||
+                        (chunk.Mesh.AtlasEpoch != atlasEpoch && _gpuWorld == null && chunk.Mesh.HoldsFreedPage(atlasEpoch)))
                     {
                         chunk.Mesh.Build(chunk, _world, Client.Game.GraphicsDevice);
+                        // the rebuild drops the range's growth from objects that left or moved
+                        chunk.RecomputeWalkZ();
                         // the Gpu prepare's tile masks depend on InChunkMesh, and the chunk's alphas may still move
                         chunk.GpuMaskDirty = true;
                         chunk.GpuFreshSteps = GPU_FADE_STEPS;
@@ -788,9 +899,9 @@ namespace ClassicUO.Game.Scenes
                     // Reset visibility and alpha for this frame
                     if (_gpuWorld == null)
                     {
-                        chunk.Mesh.Land.ResetVisibility(_meshVisBits, _meshVisCheck);
+                        chunk.Mesh.Land.ResetVisibility();
                         chunk.Mesh.Land.ResetAlpha();
-                        chunk.Mesh.Statics.ResetVisibility(_meshVisBits, _meshVisCheck);
+                        chunk.Mesh.Statics.ResetVisibility();
                         chunk.Mesh.Statics.ResetAlpha();
                     }
 
@@ -816,24 +927,9 @@ namespace ClassicUO.Game.Scenes
 
                     // T6b: the tiles whose walk merges the dynamic index
                     ulong mergeCells = ClassicUO.Game.Map.TileWalk.MergeCells(chunk);
-                    // perf-16: the tiles this fill walks (the diamond's, or all with the switch off or on a check frame);
-                    // perf-18: the tiles its Gpu hidden pass visits
-                    ulong tileMask = diamondCheck ? ulong.MaxValue : inWalk;
-                    ulong hiddenMask = diamondCheck ? ulong.MaxValue : inHidden;
-#if CUO_DEVTOOLS
-                    ulong probeTiles = diamondCheck ? ~inWalk : 0;
-                    ulong probeHidden = diamondCheck ? ~inHidden : 0;
-
-                    if (diamondCheck)
-                    {
-                        FillDiamond.CountChunk(inWalk, inHidden);
-                    }
-
-                    if (probeTiles != 0)
-                    {
-                        DiamondCheckBefore(chunk, probeTiles, mergeCells);
-                    }
-#endif
+                    // perf-16: the tiles this fill walks (the diamond's); perf-18: the tiles its Gpu hidden pass visits
+                    ulong tileMask = inWalk;
+                    ulong hiddenMask = inHidden;
 
                     for (var x = 0; x < 8 && tileMask != 0; x++)
                     {
@@ -891,26 +987,26 @@ namespace ClassicUO.Game.Scenes
                                 use_handles,
                                 GPU_WALK_MAX_Z,
                                 chunk,
-                                !full,
-                                _gpuSkipEnabled,
+                                !full || zForce,
+                                // view_margin_walk: a margin tile walked again after frames it was skipped has stale positions
+                                _gpuSkipEnabled || _vmWalk,
                                 false,
                                 (mergeCells & bit) != 0
                             );
                         }
                     }
 
+#if CUO_DEVTOOLS
+                    if (ViewMargin.WalkCheck && _vmRing)
+                    {
+                        CheckMarginWalk(chunk, fullWalk, ringWalk);
+                    }
+#endif
                     if (chunkStamps)
                     {
                         FrameStats.Enter(FrameStats.NoBucket);
                         walkStart = FrameStats.AddSince(FramePhase.PrepWalk, walkStart);
                     }
-
-#if CUO_DEVTOOLS
-                    if (probeTiles != 0)
-                    {
-                        DiamondCheckAfterWalk(chunk, probeTiles, mergeCells, in diamond.Walk);
-                    }
-#endif
 
                     // after the chunk's walk: CollectGpuHidden only reads what the walk stamped on this tile's objects
                     if (_gpuWorld != null && (hiddenMask | edgeTiles) != 0)
@@ -933,30 +1029,12 @@ namespace ClassicUO.Game.Scenes
                                 // them but outside the walk's was not walked; the walk would have drawn (stamped) nothing there
                                 if ((full || (walkTiles & bit) != 0) && (hiddenMask & bit) != 0)
                                 {
-#if CUO_DEVTOOLS
-                                    if ((probeHidden & bit) != 0)
-                                    {
-                                        DiamondCheckHidden(firstObj, !full, in diamond.Hidden);
-                                    }
-                                    else
-#endif
-                                    {
-                                        CollectGpuHidden(firstObj, !full);
-                                    }
+                                    CollectGpuHidden(firstObj, !full);
                                 }
 
                                 if ((edgeTiles & bit) != 0)
                                 {
-#if CUO_DEVTOOLS
-                                    if ((probeHidden & bit) != 0)
-                                    {
-                                        DiamondCheckEdge(firstObj, in diamond.Hidden);
-                                    }
-                                    else
-#endif
-                                    {
-                                        GpuHideCulledBaked(firstObj);
-                                    }
+                                    GpuHideCulledBaked(firstObj);
                                 }
                             }
                         }
@@ -977,6 +1055,9 @@ namespace ClassicUO.Game.Scenes
                 }
 
                 FrameStats.Add(FrameCounter.Tiles, nTiles);
+                FrameStats.Add(FrameCounter.FillChunks, nFillChunks);
+                FrameStats.Add(FrameCounter.WalkBandTiles, nWalkBand);
+                FrameStats.Add(FrameCounter.HiddenBandTiles, nHiddenBand);
             }
 
             if (FrameStats.Detail)
@@ -985,14 +1066,6 @@ namespace ClassicUO.Game.Scenes
                 BareWalk(map, minChunkX, minChunkY, maxChunkX, maxChunkY);
                 FrameStats.Begin(FramePhase.WorldPrepare);
             }
-
-#if CUO_DEVTOOLS
-            if (diamondCheck)
-            {
-                DiamondCheckSelection(in diamond.Walk);
-                FillDiamond.Report(_gpuWorld != null);
-            }
-#endif
 
             long foliageStart = FrameStats.Stamp();
             GpuPrepareEnd();
@@ -1016,23 +1089,15 @@ namespace ClassicUO.Game.Scenes
 
             long textStart = FrameStats.AddSince(FramePhase.PrepFoliageFinish, foliageStart);
             FlushWalkCounters();
+#if CUO_DEVTOOLS
+            CheckSpriteMargin();
+#endif
             UpdateTextServerEntities();
 
             if (PrepCheck.On)
             {
                 PrepCheck.Report();
             }
-#if CUO_DEVTOOLS
-            if (_meshHueCheck)
-            {
-                ReportMeshHueCheck();
-            }
-
-            if (_meshVisCheck)
-            {
-                ReportMeshVisCheck();
-            }
-#endif
             FrameStats.AddSince(FramePhase.PrepText, textStart);
 
             UpdateDrawPosition = false;
@@ -1081,7 +1146,6 @@ namespace ClassicUO.Game.Scenes
         private void UpdateTextServerEntities()
         {
             List<Entity> owners = _world.TextOwners;
-            bool skipExpired = Settings.GlobalSettings.TextSkipExpired;
 
             for (int i = owners.Count - 1; i >= 0; i--)
             {
@@ -1098,7 +1162,7 @@ namespace ClassicUO.Game.Scenes
 
                 if (e is Mobile || e.Graphic == 0x2006)
                 {
-                    if (skipExpired && e.TextAllExpired())
+                    if (e.TextAllExpired())
                     {
                         // W5: UpdateRealScreenPosition without the text layout, which would place nothing
                         e.UpdateRealScreenPositionOnly(_offset.X, _offset.Y);
@@ -1116,7 +1180,7 @@ namespace ClassicUO.Game.Scenes
             }
         }
 
-        // present_on_change_anim_due (evloop-4): the scene's own visual changes that no packet or input causes. The mobiles,
+        // visual-due tracking (evloop-4): the scene's own visual changes that no packet or input causes. The mobiles,
         // corpses and world text report from their own walks (World.Update, TextRenderer.Draw).
         private void NoteVisualDue()
         {
@@ -1153,11 +1217,69 @@ namespace ClassicUO.Game.Scenes
             }
         }
 
+        /// <summary>
+        /// event_loop_idle_wait: the scene's non-visual work that Update polls, for the wait that follows
+        /// (GameController.CollectLoopDue). Held input, walking, a macro, OPL requests, chunk loads and the world map (its
+        /// load and the 250 ms party query) poll every Update; the use queue and the delayed click have deadlines.
+        /// </summary>
+        internal void NoteLoopDue()
+        {
+            if (!_world.InGame || _world.Player == null)
+            {
+                LoopDue.Now(LoopDueSource.NotInGame);
+
+                return;
+            }
+
+            if (Mouse.LButtonPressed || Mouse.RButtonPressed || Mouse.MButtonPressed || _flags[0] || _flags[1] || _flags[2] || _flags[3]
+                || _rightMousePressed || _boatIsMoving)
+            {
+                LoopDue.Now(LoopDueSource.Input);
+            }
+
+            if (_continueRunning || _followingMode || _world.Player.Pathfinder.AutoWalking)
+            {
+                LoopDue.Now(LoopDueSource.Walk);
+            }
+
+            if (_world.Macros.IsRunning)
+            {
+                LoopDue.Now(LoopDueSource.Macro);
+            }
+
+            if (_useItemQueue.HasQueued)
+            {
+                LoopDue.At(_useItemQueue.Timer, LoopDueSource.UseQueue);
+            }
+
+            if (_world.DelayedObjectClickManager.IsEnabled)
+            {
+                // it fires once Time.Ticks reaches Timer
+                LoopDue.At((long)_world.DelayedObjectClickManager.Timer - 1, LoopDueSource.DelayedClick);
+            }
+
+            if (PacketHandlers.OplPending(_world))
+            {
+                LoopDue.Now(LoopDueSource.Opl);
+            }
+
+            if (_world.Map is { QueuedChunks: > 0 })
+            {
+                LoopDue.Now(LoopDueSource.Assets);
+            }
+
+            if (WorldMapGump.IsOpen)
+            {
+                // worldmap_idle_loop off: Now (every Update); on: Now only while a map image loads, else deadlines
+                WorldMapGump.NoteLoopDue(_world);
+            }
+        }
+
         public override void Update()
         {
             Profile currentProfile = ProfileManager.CurrentProfile;
 
-            SelectedObject.TranslatedMousePositionByViewport = Camera.MouseToWorldPosition();
+            SelectedObject.TranslatedMousePositionByViewport = MouseToWorld();
 
             base.Update();
 
@@ -1200,7 +1322,11 @@ namespace ClassicUO.Game.Scenes
             _world.BoatMovingManager.Update();
             _world.Player.Pathfinder.ProcessAutoWalk();
             _world.DelayedObjectClickManager.Update();
-            NoteVisualDue();
+
+            if (VisualDue.Tracking)
+            {
+                NoteVisualDue();
+            }
 
             if (!MoveCharacterByMouseInput() && !currentProfile.DisableArrowBtn)
             {
@@ -1381,6 +1507,17 @@ namespace ClassicUO.Game.Scenes
             }
         }
 
+        /// <summary>The mouse in the world's screen pixels (relative to the draw offset): its UI position through the inverse of
+        /// the world composite (RenderGeometry) to a world-target pixel, then the camera's inverse matrix.</summary>
+        internal Point MouseToWorld() => MouseToWorld(Client.Game.Geometry.WithViewport(Camera.Bounds), Camera, Mouse.PositionF);
+
+        internal static Point MouseToWorld(in RenderGeometry geometry, Camera camera, Vector2 mouseUi)
+        {
+            Vector2 t = geometry.UiToWorldTarget(mouseUi.X, mouseUi.Y);
+
+            return camera.ScreenToWorld(new Point((int)MathF.Floor(t.X), (int)MathF.Floor(t.Y)));
+        }
+
         public override bool Draw(UltimaBatcher2D batcher, RenderTargets renderTargets)
         {
             if (!_world.InGame)
@@ -1393,8 +1530,12 @@ namespace ClassicUO.Game.Scenes
                 return true;
             }
 
+            // chunk_lights: a growing list with a safety bound and priorities instead of the classic 100 (ChunkLights);
+            // light_range: the ranked list keeps at most light_budget lights
+            _lightRange = LightRange.Enabled;
+            _frameLights.BeginFrame(++_lightsFrame,
+                _lightRange ? LightRange.Budget(Settings.GlobalSettings?.LightBudget ?? 0) : FrameLights.SafetyBound, true);
             Viewport r_viewport = batcher.GraphicsDevice.Viewport;
-            Viewport camera_viewport = Camera.GetViewport();
             Matrix matrix = Camera.ViewTransformMatrix;
 
             var gpu = Client.Game.GetGpuWorld();
@@ -1426,21 +1567,6 @@ namespace ClassicUO.Game.Scenes
                 FrameStats.WorldHeld = hold;
                 FrameStats.WorldShown |= !hold;
 
-                if (!hold)
-                {
-                    FrameStats.Begin(FramePhase.Lights);
-                    PrepareLightsRendering(batcher, ref matrix, renderTargets);
-                    FrameStats.End(FramePhase.Lights);
-                }
-                else
-                {
-                    // the light target keeps the held frame's lights
-                    InitializeRenderTargets(renderTargets);
-                    _lightCount = 0;
-                }
-
-                batcher.GraphicsDevice.Viewport = camera_viewport;
-
                 if (ready)
                 {
                     DrawWorldGpu(batcher, ref matrix, renderTargets, gpu, hold);
@@ -1449,6 +1575,29 @@ namespace ClassicUO.Game.Scenes
                     // visited (a chunk still in the ChunkLoadQueue has no dynamic objects or overrides yet)
                     bool visibleReady = gpu.VisibleReady && _world.Map.DrawPending == 0;
                     _settle.End(visibleReady);
+                    // asset_ready_wake: a held or partial frame is followed by one as soon as a load it waits for completes
+                    var gw = gpu.World;
+                    // asset_prefetch_on_packet: a mobile kept its previous look, or drew nothing at first sight, while its pages load
+                    bool lookWait = LookPrefetch.FrameHeld != 0 || LookPrefetch.FrameFirstSightWait != 0;
+                    AssetWake.SceneIncomplete = (hold || !visibleReady || lookWait) && (gw.LoadsPending || _world.Map.DrawPending != 0);
+
+                    if (AssetWake.SceneIncomplete)
+                    {
+                        AssetWake.SceneCauses |= (gw.Chunks.PendingChunks != 0 || gw.Chunks.UploadQueueLength != 0 ? AssetWake.CauseChunks : 0)
+                            | (gw.Pages.Pending ? AssetWake.CausePages : 0) | (gw.AnimPages != null && gw.AnimPages.Pending ? AssetWake.CauseAnimPages : 0)
+                            | (_world.Map.DrawPending != 0 ? AssetWake.CauseMapDraw : 0) | (lookWait ? AssetWake.CauseHeld : 0);
+                    }
+                    AssetWake.SceneStale = gw.Pages.LoadedNotPlaced + (gw.AnimPages?.LoadedNotPlaced ?? 0);
+#if CUO_DEVTOOLS
+                    if (hold || _settle.Episode != WorldDiscontinuity.None)
+                    {
+                        PopInStats.EndRun();
+                    }
+                    else
+                    {
+                        PopInStats.OnWalkingFrame(visibleReady, gpu.World, _world.Map.DrawPending);
+                    }
+#endif
 
                     if (Map.MapWarmup.CollectPending)
                     {
@@ -1462,6 +1611,24 @@ namespace ClassicUO.Game.Scenes
                     }
                 }
 
+                // after the world pass: the lights its walk collected, at this frame's offset (FrameLights)
+                if (!hold)
+                {
+                    FrameStats.Begin(FramePhase.Lights);
+                    PrepareLightsRendering(batcher, ref matrix, renderTargets);
+                    FrameStats.End(FramePhase.Lights);
+                }
+                else
+                {
+                    // the light target keeps the held frame's lights, and the composite keeps the configuration they were
+                    // drawn for: setting it from this frame's light state composited the held target in another mode when the
+                    // state changed during the hold (leaving a dark dungeon into daylight through a teleporter: the held
+                    // darkness map, black with orange torch halos, alpha-blended over the world, light-edges)
+#if CUO_DEVTOOLS
+                    LightFrameLog.OnHeld();
+#endif
+                }
+
                 renderTargets.WorldFade = ready ? _settle.Fade : 0f;
             }
             else if (GpuDeviceLost.WorldSetupFailed)
@@ -1472,12 +1639,11 @@ namespace ClassicUO.Game.Scenes
             else
             {
                 // the developer comparison mode (-worldrenderer legacy, DevBench world:legacy), never a fallback
+                DrawWorld(batcher, ref matrix, renderTargets);
+                // after the world draw: the lights its walk collected, at this frame's offset (FrameLights)
                 FrameStats.Begin(FramePhase.Lights);
                 PrepareLightsRendering(batcher, ref matrix, renderTargets);
                 FrameStats.End(FramePhase.Lights);
-                batcher.GraphicsDevice.Viewport = camera_viewport;
-
-                DrawWorld(batcher, ref matrix, renderTargets);
                 _settle.OnOtherRenderer();
                 FrameStats.WorldShown = true;
 
@@ -1496,6 +1662,10 @@ namespace ClassicUO.Game.Scenes
             }
 
             batcher.GraphicsDevice.Viewport = r_viewport;
+#if CUO_DEVTOOLS
+            LightFrameLog.OnWorldOffset(_offset.X, _offset.Y);
+            LightFrameLog.OnCompose(_composeMode, _lightTargetMode, _world.Light.Overall, _world.Light.Personal, _world.Light.RealOverall, _world.Light.RealPersonal, _world.Player.X, _world.Player.Y, _frameLights.Refused);
+#endif
 
             return base.Draw(batcher, renderTargets);
         }
@@ -1514,6 +1684,8 @@ namespace ClassicUO.Game.Scenes
             SelectedObject.Object = null;
             Profiler.EnterContext(Profiler.ProfilerContext.RENDER_FRAME_WORLD_PREPARE);
             FillGameObjectList();
+            // the fill moved the draw offset: the matrix snaps the world origin for it (Camera.SetWorldOffset)
+            matrix = Camera.ViewTransformMatrix;
 
             // Restore previous highlight's original hue before applying new one
             if (_prevMeshHighlight != null
@@ -1611,6 +1783,12 @@ namespace ClassicUO.Game.Scenes
             batcher.SetStencil(null);
             batcher.SetCircleOfTransparencyRadius(0f);
             batcher.End();
+#if CUO_DEVTOOLS
+            if (GeometryProbe.Active)
+            {
+                GeometryProbe.OnWorldPass(batcher.GraphicsDevice, batcher, renderTargets.WorldRenderTarget, matrix, false, 0, 0, 0, 0, _offset.X, _offset.Y);
+            }
+#endif
 
             batcher.GraphicsDevice.SetRenderTarget(null);
             Profiler.ExitContext(Profiler.ProfilerContext.RENDER_FRAME_WORLD);
@@ -1630,79 +1808,125 @@ namespace ClassicUO.Game.Scenes
                 batcher.GraphicsDevice.SetRenderTarget(renderTargets.LightRenderTarget);
                 batcher.GraphicsDevice.Clear(ClearOptions.Target, Color.Transparent, 0f, 0);
                 batcher.GraphicsDevice.SetRenderTarget(null);
+#if CUO_DEVTOOLS
+                _lightTargetMode = 0;
+                LightFrameLog.OnLightPass(false, UseLights, UseAltLights, _world.Light.IsometricLevel, _frameLights.Count, 0, _offset.X, _offset.Y);
+#endif
 
                 return false;
             }
 
+            // chunk_lights: the static lights from the chunks' emitter lists, and the light sources beside the walked view whose
+            // halo reaches into it (ViewMargin)
+            AddChunkLights();
+            int lightCount = _frameLights.CountFor(_lightsFrame);
+
+            // light_range: past the budget the lowest-ranked kept lights fade by rank
+            if (_lightRange && _frameLights.Refused > 0 && lightCount > 0)
+            {
+                _frameLights.FadeLowest(LightRange.FadeRanks);
+            }
+#if CUO_DEVTOOLS
+            LightRangeCheck(lightCount);
+
+            if (LightSlotDiag.Armed)
+            {
+                Point vMin = Camera.ScreenToWorld(Point.Zero);
+                Point vMax = Camera.ScreenToWorld(new Point(Camera.Bounds.Width, Camera.Bounds.Height));
+                LightSlotDiag.EndFrame(vMin.X, vMin.Y, vMax.X, vMax.Y, lightCount);
+            }
+
+            _lightTargetMode = UseAltLights ? 2 : 1;
+#endif
+            // light_occlusion_bake: new or changed masked glows into the atlas before the light target is bound
+            LightBakePrepass(batcher, ref matrix, lightCount, renderTargets.LightRenderTarget);
             batcher.GraphicsDevice.SetRenderTarget(renderTargets.LightRenderTarget);
-            batcher.GraphicsDevice.Clear(ClearOptions.Target, Color.Black, 0f, 0);
+            // light_batch: the batched path runs with light_occlusion (LightBatch)
+            bool batch = LightBatch.Enabled;
+#if CUO_DEVTOOLS
+            // CUO_LIGHT_OCC_BAKE_CHECK: the pass without the atlas first, read back, then the baked one over it
+            bool bakeCompare = LightBakeCompareDue();
 
-            if (!UseAltLights)
+            if (bakeCompare)
             {
-                float lightColor = _world.Light.IsometricLevel;
-
-                if (ProfileManager.CurrentProfile.UseDarkNights)
-                {
-                    lightColor -= 0.04f;
-                }
-
-                batcher.GraphicsDevice.Clear(
-                    ClearOptions.Target,
-                    new Vector4(lightColor, lightColor, lightColor, 1),
-                    0f,
-                    0
-                );
+                _lkUse = false;
+                ClearLightTarget(batcher.GraphicsDevice);
+                DrawLightPass(batcher, ref matrix, lightCount, batch);
+                batcher.GraphicsDevice.SetRenderTarget(null);
+                LightBakeReadback(renderTargets.LightRenderTarget, true);
+                batcher.GraphicsDevice.SetRenderTarget(renderTargets.LightRenderTarget);
+                _lkUse = true;
             }
 
-            batcher.Begin(null, matrix);
-            batcher.SetBlendState(BlendState.Additive);
+            // CUO_LIGHT_BATCH_CHECK: the other path first, read back, then the active one over it
+            bool compare = LightBatchCompareDue();
 
-            Vector3 hue = Vector3.Zero;
-
-            hue.Z = 1f;
-
-            for (int i = 0; i < _lightCount; i++)
+            if (compare)
             {
-                ref LightData l = ref _lights[i];
-                ref readonly var lightInfo = ref Client.Game.UO.Lights.GetLight(l.ID);
+                ClearLightTarget(batcher.GraphicsDevice);
+                DrawLightPass(batcher, ref matrix, lightCount, !batch);
+                batcher.GraphicsDevice.SetRenderTarget(null);
+                LightBatchReadback(renderTargets.LightRenderTarget, true);
+                batcher.GraphicsDevice.SetRenderTarget(renderTargets.LightRenderTarget);
+            }
+#endif
+            ClearLightTarget(batcher.GraphicsDevice);
 
-                if (lightInfo.Texture == null)
+#if CUO_DEVTOOLS
+            if (LightFrameLog.Active)
+            {
+                uint h = 2166136261;
+
+                for (int i = 0; i < lightCount; i++)
                 {
-                    continue;
+                    ref FrameLights.Entry d = ref _frameLights[i];
+                    h = (h ^ (uint)(d.ID | d.Color << 8)) * 16777619;
+                    h = (h ^ (uint)d.DrawX) * 16777619;
+                    h = (h ^ (uint)d.DrawY) * 16777619;
                 }
 
-                hue.X = l.Color;
-                hue.Y =
-                    hue.X > 1.0f
-                        ? l.IsHue
-                            ? ShaderHueTranslator.SHADER_HUED
-                            : ShaderHueTranslator.SHADER_LIGHTS
-                        : ShaderHueTranslator.SHADER_NONE;
-
-                batcher.Draw(
-                    lightInfo.Texture,
-                    new Vector2(
-                        l.DrawX - lightInfo.UV.Width * 0.5f,
-                        l.DrawY - lightInfo.UV.Height * 0.5f
-                    ),
-                    lightInfo.UV,
-                    hue,
-                    0f
-                );
+                LightFrameLog.OnLightPass(true, UseLights, UseAltLights, _world.Light.IsometricLevel, lightCount, h, _offset.X, _offset.Y);
             }
-
-            _lightCount = 0;
-
-            batcher.SetBlendState(null);
-            batcher.End();
+#endif
+            DrawLightPass(batcher, ref matrix, lightCount, batch);
+#if CUO_DEVTOOLS
+            LightOcclusionSummary();
+            LightAlphaFadeSummary();
+            LightRangeSummary();
+#endif
+#if CUO_DEVTOOLS
+            if (GeometryProbe.Active)
+            {
+                GeometryProbe.OnLightPass(batcher.GraphicsDevice, batcher, renderTargets.LightRenderTarget, matrix, lightCount,
+                    lightCount > 0 ? _frameLights[0].DrawX : 0, lightCount > 0 ? _frameLights[0].DrawY : 0);
+            }
+#endif
 
             batcher.GraphicsDevice.SetRenderTarget(null);
+#if CUO_DEVTOOLS
+            if (compare)
+            {
+                LightBatchReadback(renderTargets.LightRenderTarget, false);
+            }
+
+            if (bakeCompare)
+            {
+                LightBakeReadback(renderTargets.LightRenderTarget, false);
+            }
+
+            LightBakeSummary();
+
+            LightBatchSummary();
+#endif
 
             return true;
         }
 
         private void InitializeRenderTargets(RenderTargets renderTargets)
         {
+#if CUO_DEVTOOLS
+            _composeMode = UseAltLights ? 2 : UseLights ? 1 : 0;
+#endif
             renderTargets.SetLightsConfiguration(
                 UseAltLights ? _altLightsBlend : (UseLights ? _darknessBlend : _noLightsBlend),
                 UseAltLights ? _altLightsHue : _lightsHue
@@ -1712,21 +1936,11 @@ namespace ClassicUO.Game.Scenes
         public override void DrawUI(UltimaBatcher2D batcher)
         {
             _healthLinesManager.Draw(batcher, 0f);
-#if CUO_DEVTOOLS
-            BaseGameObject fillSelection = SelectedObject.Object;
-#endif
 
             if (!UIManager.IsMouseOverWorld)
             {
                 SelectedObject.Object = null;
             }
-
-#if CUO_DEVTOOLS
-            if (PickSkip.Check)
-            {
-                PickSkip.Judge(fillSelection, SelectedObject.Object);
-            }
-#endif
 
             _world.WorldTextManager.ProcessWorldText(true);
             _world.WorldTextManager.Draw(batcher, Camera.Bounds.X, Camera.Bounds.Y, 0);
@@ -1834,15 +2048,6 @@ namespace ClassicUO.Game.Scenes
                     TextType.CLIENT
                 );
             }
-        }
-
-        private struct LightData
-        {
-            public byte ID;
-            public ushort Color;
-            public bool IsHue;
-            public int DrawX,
-                DrawY;
         }
     }
 }
