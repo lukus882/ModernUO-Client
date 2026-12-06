@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>ModernUoLauncher</AssemblyName>
+    <RootNamespace>ModernUoLauncher</RootNamespace>
+    <ApplicationIcon>modernuo.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- WPF needs real culture data; the client's build props turn invariant globalization on for AOT. -->
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <UseSystemResourceKeys>false</UseSystemResourceKeys>
+    <Company>ModernUO</Company>
+    <Product>ModernUO Client</Product>
+    <AssemblyTitle>ModernUO Client Launcher</AssemblyTitle>
+    <Description>Shard launcher for the ModernUO client.</Description>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="modernuo.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Unpacks the zstd release payloads listed in latest.json. -->
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.1" />
+  </ItemGroup>
+
+</Project>

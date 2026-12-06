@@ -264,4 +264,5 @@ paket.lock
 __pycache__/
 *.pyc
 /.svn
-Data
+# Anchored: a bare `Data` also swallowed src/ClassicUO.Client/Game/Data/ and hid new sources from git.
+/Data/
